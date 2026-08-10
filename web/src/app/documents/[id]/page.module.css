@@ -1,0 +1,135 @@
+.main {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 40px 24px 64px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.docTitle {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.docId {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-top: 2px;
+}
+
+.statusBadge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.statusDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--text-dim);
+}
+
+.status-connected {
+  color: var(--accent);
+  border-color: var(--accent-dim);
+}
+.status-connected .statusDot {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(79, 209, 197, 0.15);
+}
+
+.status-connecting .statusDot,
+.status-reconnecting .statusDot {
+  background: #d9a441;
+}
+.status-connecting,
+.status-reconnecting {
+  color: #d9a441;
+}
+
+.status-disconnected .statusDot {
+  background: var(--danger);
+}
+.status-disconnected {
+  color: var(--danger);
+}
+
+.editor {
+  width: 100%;
+  min-height: 420px;
+  resize: vertical;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 20px;
+  font-family: var(--font-mono);
+  font-size: 15px;
+  line-height: 1.7;
+  color: var(--text);
+}
+
+.editor::placeholder {
+  color: var(--text-dim);
+}
+
+.editor:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.debugPanel {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 1px;
+  background: var(--border);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.debugStat {
+  background: var(--surface);
+  padding: 14px 16px;
+}
+
+.debugLabel {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-dim);
+  margin-bottom: 6px;
+}
+
+.debugValue {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.debugValueMono {
+  font-size: 13px;
+  font-weight: 500;
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

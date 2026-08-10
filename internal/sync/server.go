@@ -15,34 +15,57 @@ import (
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 4096,
-	CheckOrigin:     func(r *http.Request) bool { return true },
+	// TODO(Section 24, project brief): real origin validation before
+	// production use. Accepting all origins is acceptable for local
+	// development and the test suite, not for a deployed server.
+	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
 // joinDeadline bounds how long a newly-upgraded connection has to send
 // its join_document message before the server gives up on it.
 const joinDeadline = 10 * time.Second
 
-// Server ties together everything this package builds
+// DocumentCreator is the subset of *store.DocumentStore this package
+// depends on, satisfied structurally the same way Persister is. A join
+// for a document ID that has never been seen before must not fail with
+// an opaque foreign-key error the first time an operation is persisted
+// -- so ServeWS ensures the document row exists before joining the
+// room.
+type DocumentCreator interface {
+	CreateDocumentIfNotExists(ctx context.Context, id, title string) error
+}
+
+// Server ties together everything this package builds: it upgrades an
+// HTTP request to a WebSocket connection, requires join_document as the
+// first message, ensures the document exists, joins the corresponding
+// DocumentRoom (creating it via RoomManager if needed), sends
+// initial_sync, and then runs the connection's read/write pumps until
+// it disconnects.
 type Server struct {
 	Connections *ConnectionManager
 	Rooms       *RoomManager
+	documents   DocumentCreator
 }
 
-// NewServer constructs a Server backed by persister, with rooms torn
-// down roomGracePeriod after becoming empty (see RoomManager).
-func NewServer(persister Persister, roomGracePeriod time.Duration) *Server {
+// NewServer constructs a Server backed by persister and documents, with
+// rooms torn down roomGracePeriod after becoming empty (see
+// RoomManager).
+func NewServer(persister Persister, documents DocumentCreator, roomGracePeriod time.Duration) *Server {
 	return &Server{
 		Connections: NewConnectionManager(),
 		Rooms:       NewRoomManager(persister, roomGracePeriod),
+		documents:   documents,
 	}
 }
 
 // ServeWS is an http.HandlerFunc-compatible method that upgrades the
-// request to a WebSocket connection and runs it to completion.
+// request to a WebSocket connection and runs it to completion. Register
+// it on whatever path your HTTP router uses for the sync endpoint (e.g.
+// "/ws").
 func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		return
+		return // Upgrade already wrote an appropriate HTTP error response
 	}
 
 	conn.SetReadDeadline(time.Now().Add(joinDeadline))
@@ -67,6 +90,14 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 	s.Connections.Register(client)
 
 	ctx := r.Context()
+
+	if err := s.documents.CreateDocumentIfNotExists(ctx, env.DocumentID, ""); err != nil {
+		log.Printf("sync: failed to ensure document %q exists: %v", env.DocumentID, err)
+		s.Connections.Unregister(client)
+		client.Close("failed to join document")
+		return
+	}
+
 	room, err := s.Rooms.GetOrCreateRoom(ctx, env.DocumentID)
 	if err != nil {
 		log.Printf("sync: failed to join document %q: %v", env.DocumentID, err)

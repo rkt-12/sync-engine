@@ -1,0 +1,308 @@
+import { Document, ElementID, InsertOperation, DeleteOperation, LogicalClock, Operation, RootID } from "@/lib/crdt";
+import { Envelope } from "@/lib/protocol/message";
+import {
+  buildJoinDocument,
+  buildOperation,
+  buildSyncRequest,
+  decodeAcknowledgement,
+  decodeInitialSync,
+  decodeOperationBatchEnvelope,
+  decodeOperationEnvelope,
+  decodeSyncResponse,
+} from "@/lib/protocol/codec";
+
+/**
+ * SyncClient owns one document's local-first editing session: a local
+ * CRDT replica, a WebSocket connection to the Go server, and the
+ * pending-operations bookkeeping described in docs/architecture.md
+ * ("Local-First Editing").
+ *
+ * Local-first flow (see docs, Section 7 of the original project brief):
+ * user edits -> generate operation -> apply to local replica
+ * immediately -> render -> send over the wire -> remove from pending on
+ * acknowledgement. If the socket isn't open when an edit is made, the
+ * operation stays applied locally and in the pending map, and is
+ * flushed automatically once a connection re-establishes -- a
+ * lightweight preview of Phase 7's formal offline-editing design
+ * (IndexedDB persistence, explicit reconnect protocol), NOT that design
+ * itself: pending edits here are in-memory only and would be lost on a
+ * full page reload while offline. Flagged as a known limitation.
+ */
+
+export type ConnectionStatus = "connecting" | "connected" | "disconnected" | "reconnecting";
+
+export interface SyncClientSnapshot {
+  text: string;
+  connectionStatus: ConnectionStatus;
+  clientId: string;
+  documentId: string;
+  pendingOperationCount: number;
+  lastAcknowledgedServerSequence: number;
+  operationCount: number;
+  reconnectAttempts: number;
+}
+
+export type Listener = (snapshot: SyncClientSnapshot) => void;
+
+const RECONNECT_BASE_DELAY_MS = 500;
+const RECONNECT_MAX_DELAY_MS = 10_000;
+
+export class SyncClient {
+  private readonly documentId: string;
+  private readonly wsUrl: string;
+  private readonly sessionClientId: string;
+  private readonly crdtClientId: number;
+  private readonly document: Document;
+  private readonly clock = new LogicalClock();
+  private readonly pending = new Map<string, Operation>(); // messageId -> operation awaiting ack
+  private readonly listeners = new Set<Listener>();
+
+  private ws: WebSocket | null = null;
+  private status: ConnectionStatus = "disconnected";
+  private reconnectAttempts = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private closedByUser = false;
+  private lastAckedServerSequence = 0;
+
+  constructor(documentId: string, wsUrl: string) {
+    this.documentId = documentId;
+    this.wsUrl = wsUrl;
+    this.crdtClientId = generateNumericClientId();
+    this.sessionClientId = String(this.crdtClientId);
+    this.document = new Document(documentId);
+  }
+
+  /** Subscribes to snapshot updates; immediately invoked once with the
+   * current snapshot. Returns an unsubscribe function. */
+  subscribe(listener: Listener): () => void {
+    this.listeners.add(listener);
+    listener(this.snapshot());
+    return () => this.listeners.delete(listener);
+  }
+
+  connect(): void {
+    this.closedByUser = false;
+    this.openSocket();
+  }
+
+  close(): void {
+    this.closedByUser = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.ws?.close();
+  }
+
+  /** Inserts value immediately after afterElementId (null = start of
+   * document). Local-first: applied to the local replica before any
+   * network round trip. */
+  insertAfter(afterElementId: ElementID | null, value: string): void {
+    const counter = this.clock.next();
+    const id = { clientId: this.crdtClientId, counter };
+    const op: InsertOperation = {
+      kind: "insert",
+      operationId: id,
+      documentId: this.documentId,
+      clientId: this.crdtClientId,
+      logicalClock: counter,
+      parentElementId: afterElementId ?? RootID,
+      elementId: id,
+      value,
+    };
+    this.applyLocalAndSend(op);
+  }
+
+  /** Deletes the element at targetElementId. Local-first, like insertAfter. */
+  deleteElement(targetElementId: ElementID): void {
+    const counter = this.clock.next();
+    const op: DeleteOperation = {
+      kind: "delete",
+      operationId: { clientId: this.crdtClientId, counter },
+      documentId: this.documentId,
+      clientId: this.crdtClientId,
+      logicalClock: counter,
+      targetElementId,
+    };
+    this.applyLocalAndSend(op);
+  }
+
+  /** Returns the ElementID immediately before a given visible-text
+   * offset, or null for "start of document" -- translates a cursor
+   * position into a CRDT parent reference for insertAfter. */
+  elementIdBeforeOffset(offset: number): ElementID | null {
+    const visible = this.document.visibleSequence();
+    if (offset <= 0) return null;
+    return visible[Math.min(offset, visible.length) - 1] ?? null;
+  }
+
+  /** Returns the ElementID at a given visible-text offset (0-based), for deleteElement. */
+  elementIdAtOffset(offset: number): ElementID | null {
+    const visible = this.document.visibleSequence();
+    return visible[offset] ?? null;
+  }
+
+  private snapshot(): SyncClientSnapshot {
+    return {
+      text: this.document.materialize(),
+      connectionStatus: this.status,
+      clientId: this.sessionClientId,
+      documentId: this.documentId,
+      pendingOperationCount: this.pending.size,
+      lastAcknowledgedServerSequence: this.lastAckedServerSequence,
+      operationCount: this.document.visibleSequence().length,
+      reconnectAttempts: this.reconnectAttempts,
+    };
+  }
+
+  private emit(): void {
+    const snap = this.snapshot();
+    for (const listener of this.listeners) listener(snap);
+  }
+
+  private setStatus(status: ConnectionStatus): void {
+    this.status = status;
+    this.emit();
+  }
+
+  private openSocket(): void {
+    this.setStatus(this.reconnectAttempts > 0 ? "reconnecting" : "connecting");
+    const ws = new WebSocket(this.wsUrl);
+    this.ws = ws;
+
+    ws.addEventListener("open", () => {
+      ws.send(JSON.stringify(buildJoinDocument(this.documentId, this.sessionClientId)));
+    });
+
+    ws.addEventListener("message", (event) => {
+      this.handleMessage(String(event.data));
+    });
+
+    ws.addEventListener("close", () => {
+      this.ws = null;
+      this.setStatus("disconnected");
+      if (!this.closedByUser) {
+        this.scheduleReconnect();
+      }
+    });
+
+    // No handler needed for "error": the browser also fires "close"
+    // right after a failed connection attempt, and that's where
+    // reconnect scheduling happens -- handling both would risk
+    // double-scheduling.
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer) return;
+    const delay = Math.min(
+      RECONNECT_BASE_DELAY_MS * 2 ** this.reconnectAttempts,
+      RECONNECT_MAX_DELAY_MS,
+    );
+    const jitter = delay * (0.8 + Math.random() * 0.4); // +/- 20%
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.reconnectAttempts += 1;
+      this.openSocket();
+    }, jitter);
+  }
+
+  private handleMessage(raw: string): void {
+    let env: Envelope;
+    try {
+      env = JSON.parse(raw) as Envelope;
+    } catch {
+      return;
+    }
+
+    switch (env.type) {
+      case "initial_sync": {
+        const { operations, serverSequence } = decodeInitialSync(env);
+        this.document.applyBatch(operations);
+        this.lastAckedServerSequence = serverSequence;
+        this.reconnectAttempts = 0;
+        this.setStatus("connected");
+        this.flushPending();
+        break;
+      }
+
+      case "operation": {
+        this.document.apply(decodeOperationEnvelope(env));
+        this.emit();
+        break;
+      }
+
+      case "operation_batch": {
+        this.document.applyBatch(decodeOperationBatchEnvelope(env));
+        this.emit();
+        break;
+      }
+
+      case "acknowledgement": {
+        const ack = decodeAcknowledgement(env);
+        this.pending.delete(ack.acknowledgedMessageId);
+        if (ack.serverSequence > this.lastAckedServerSequence) {
+          this.lastAckedServerSequence = ack.serverSequence;
+        }
+        this.emit();
+        break;
+      }
+
+      case "sync_response": {
+        const { operations, hasMore, serverSequence } = decodeSyncResponse(env);
+        this.document.applyBatch(operations);
+        this.lastAckedServerSequence = serverSequence;
+        this.emit();
+        if (hasMore) {
+          this.sendSyncRequest();
+        }
+        break;
+      }
+
+      case "error": {
+        // A dedicated error listener could be added if the UI needs to
+        // react beyond visibility in the console.
+        console.error("sync: server reported an error:", env.payload);
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  private sendSyncRequest(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(
+      JSON.stringify(buildSyncRequest(this.documentId, this.sessionClientId, this.lastAckedServerSequence)),
+    );
+  }
+
+  private flushPending(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    for (const [messageId, op] of this.pending) {
+      this.ws.send(JSON.stringify(buildOperation(this.documentId, this.sessionClientId, messageId, op)));
+    }
+  }
+
+  private applyLocalAndSend(op: Operation): void {
+    this.document.apply(op);
+    const messageId = `${this.crdtClientId}-${op.operationId.counter}`;
+    this.pending.set(messageId, op);
+    this.emit();
+
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(buildOperation(this.documentId, this.sessionClientId, messageId, op)));
+    }
+    // If not connected, the operation stays in `pending` and is sent by
+    // flushPending() once the next initial_sync completes.
+  }
+}
+
+function generateNumericClientId(): number {
+  // Random 31-bit positive integer -- ample collision resistance for a
+  // demo/portfolio session identifier; a production system would use a
+  // server-assigned or otherwise namespaced client id.
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  return arr[0] % 0x7fffffff;
+}

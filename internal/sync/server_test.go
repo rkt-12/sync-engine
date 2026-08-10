@@ -62,7 +62,8 @@ func testServer(t *testing.T) (*Server, *pgxpool.Pool) {
 	}
 
 	opStore := store.NewOperationStore(pool)
-	srv := NewServer(opStore, time.Minute)
+	docStore := store.NewDocumentStore(pool)
+	srv := NewServer(opStore, docStore, time.Minute)
 	return srv, pool
 }
 
@@ -145,6 +146,54 @@ func (c *wsClient) receiveType(want protocol.MessageType) protocol.Envelope {
 	}
 	c.t.Fatalf("did not receive a message of type %q within 5 messages", want)
 	return protocol.Envelope{}
+}
+
+func TestEndToEnd_JoiningNewDocument_AutoCreatesDocumentRow(t *testing.T) {
+	srv, pool := testServer(t)
+	docID := e2eDocumentID(t)
+	// Deliberately NOT calling createDoc here -- this is the whole point
+	// of the test: a client opening a document ID that has never been
+	// seen before must not fail on the first operation with an opaque
+	// foreign-key error.
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(srv.ServeWS))
+	defer httpSrv.Close()
+
+	client := dialTestServer(t, httpSrv.URL, docID, "client-A")
+	client.receiveType(protocol.TypeInitialSync)
+
+	op := crdt.InsertOperation{
+		OperationID:     crdt.OperationID{ClientID: 1, Counter: 1},
+		DocumentID:      docID,
+		ClientID:        1,
+		LogicalClock:    1,
+		ParentElementID: crdt.ElementID(crdt.RootID),
+		ElementID:       crdt.ElementID{ClientID: 1, Counter: 1},
+		Value:           'z',
+	}
+	env, err := protocol.NewOperationEnvelope(docID, "client-A", "msg-1", op)
+	if err != nil {
+		t.Fatalf("NewOperationEnvelope failed: %v", err)
+	}
+	client.send(env)
+
+	ack := client.receiveType(protocol.TypeAcknowledgement)
+	var ackPayload protocol.AcknowledgementPayload
+	if err := json.Unmarshal(ack.Payload, &ackPayload); err != nil {
+		t.Fatalf("decoding acknowledgement failed: %v", err)
+	}
+	if ackPayload.ServerSequence <= 0 {
+		t.Errorf("expected a positive server sequence in the ack, got %d", ackPayload.ServerSequence)
+	}
+
+	docs := store.NewDocumentStore(pool)
+	exists, err := docs.DocumentExists(context.Background(), docID)
+	if err != nil {
+		t.Fatalf("DocumentExists failed: %v", err)
+	}
+	if !exists {
+		t.Error("expected the document row to have been auto-created on join")
+	}
 }
 
 func TestEndToEnd_TwoClients_ConvergeThroughRealServer(t *testing.T) {
