@@ -217,7 +217,7 @@ export class SyncClient {
     switch (env.type) {
       case "initial_sync": {
         const { operations, serverSequence } = decodeInitialSync(env);
-        this.document.applyBatch(operations);
+        this.applyRemote(operations);
         this.lastAckedServerSequence = serverSequence;
         this.reconnectAttempts = 0;
         this.setStatus("connected");
@@ -226,13 +226,13 @@ export class SyncClient {
       }
 
       case "operation": {
-        this.document.apply(decodeOperationEnvelope(env));
+        this.applyRemote([decodeOperationEnvelope(env)]);
         this.emit();
         break;
       }
 
       case "operation_batch": {
-        this.document.applyBatch(decodeOperationBatchEnvelope(env));
+        this.applyRemote(decodeOperationBatchEnvelope(env));
         this.emit();
         break;
       }
@@ -249,7 +249,7 @@ export class SyncClient {
 
       case "sync_response": {
         const { operations, hasMore, serverSequence } = decodeSyncResponse(env);
-        this.document.applyBatch(operations);
+        this.applyRemote(operations);
         this.lastAckedServerSequence = serverSequence;
         this.emit();
         if (hasMore) {
@@ -268,6 +268,21 @@ export class SyncClient {
       default:
         break;
     }
+  }
+
+  /**
+   * Applies operations received from the server. Every remote operation
+   * advances the local Lamport clock first (local = max(local, remote)),
+   * so the next local operation always gets a counter higher than any
+   * operation this replica has seen (Invariant 12). All four receive
+   * paths -- initial_sync, operation, operation_batch, sync_response --
+   * go through here so none of them can skip the observe step.
+   */
+  private applyRemote(operations: Operation[]): void {
+    for (const op of operations) {
+      this.clock.observe(op.logicalClock);
+    }
+    this.document.applyBatch(operations);
   }
 
   private sendSyncRequest(): void {

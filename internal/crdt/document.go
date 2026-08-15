@@ -37,23 +37,11 @@ func (d *Document) HasOperation(id OperationID) bool {
 // Insert applies an InsertOperation, adding one new character to the document positioned relative to op.ParentElementID.
 // It is idempotent: if op.OperationID has already been applied, Insert returns nil without modifying the document.
 func (d *Document) Insert(op InsertOperation) error {
-	if op.DocumentID != d.id {
-		return fmt.Errorf("%w: operation is for document %q, this document is %q",
-			ErrDocumentMismatch, op.DocumentID, d.id)
+	if err := d.Validate(op); err != nil {
+		return err
 	}
-
 	if d.HasOperation(OperationID(op.OperationID)) {
 		return nil
-	}
-
-	if _, exists := d.elements[op.ElementID]; exists {
-		return fmt.Errorf("%w: %+v", ErrDuplicateElement, op.ElementID)
-	}
-
-	if !op.ParentElementID.IsRoot() {
-		if _, exists := d.elements[op.ParentElementID]; !exists {
-			return fmt.Errorf("%w: %+v", ErrParentNotFound, op.ParentElementID)
-		}
 	}
 
 	el := &element{
@@ -79,11 +67,9 @@ func (d *Document) Insert(op InsertOperation) error {
 // deletion is recorded as pending and applied automatically the moment
 // the corresponding Insert arrives.
 func (d *Document) Delete(op DeleteOperation) error {
-	if op.DocumentID != d.id {
-		return fmt.Errorf("%w: operation is for document %q, this document is %q",
-			ErrDocumentMismatch, op.DocumentID, d.id)
+	if err := d.Validate(op); err != nil {
+		return err
 	}
-
 	if d.HasOperation(OperationID(op.OperationID)) {
 		return nil
 	}
@@ -96,6 +82,42 @@ func (d *Document) Delete(op DeleteOperation) error {
 
 	d.appliedOps[OperationID(op.OperationID)] = struct{}{}
 	return nil
+}
+
+// Validate reports whether Apply(op) would succeed, without modifying the
+// document. It is the single home of Insert's and Delete's precondition
+// checks, so a caller that must not act on an operation the engine would
+// reject (the sync server, before persisting) uses the exact same rules.
+//
+// An already-applied operation is valid: re-applying it is a no-op.
+// A delete is valid even if its target is unknown (delete-before-insert).
+// An insert is invalid if its element already exists or its parent has
+// not been applied yet (the causal-delivery assumption).
+func (d *Document) Validate(op Operation) error {
+	if op.Document() != d.id {
+		return fmt.Errorf("%w: operation is for document %q, this document is %q",
+			ErrDocumentMismatch, op.Document(), d.id)
+	}
+	if d.HasOperation(op.ID()) {
+		return nil
+	}
+
+	switch o := op.(type) {
+	case InsertOperation:
+		if _, exists := d.elements[o.ElementID]; exists {
+			return fmt.Errorf("%w: %+v", ErrDuplicateElement, o.ElementID)
+		}
+		if !o.ParentElementID.IsRoot() {
+			if _, exists := d.elements[o.ParentElementID]; !exists {
+				return fmt.Errorf("%w: %+v", ErrParentNotFound, o.ParentElementID)
+			}
+		}
+		return nil
+	case DeleteOperation:
+		return nil
+	default:
+		return fmt.Errorf("%w: %T", ErrUnsupportedOperation, op)
+	}
 }
 
 // Materialize returns the visible document text: every non-tombstoned element's value, concatenated in document order.

@@ -1,0 +1,143 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { RootID } from "../crdt/identifier";
+import { InsertOperation } from "../crdt/operation";
+import { marshalOperation } from "../crdt/serialization";
+import { SyncClient } from "./client";
+
+/**
+ * Minimal stand-in for the browser WebSocket: records what the client
+ * sends and lets the test push server messages in. No real network.
+ */
+class FakeWebSocket {
+  static readonly OPEN = 1;
+  static instances: FakeWebSocket[] = [];
+
+  readyState = 0;
+  sent: Record<string, unknown>[] = [];
+  private listeners = new Map<string, ((event: { data?: unknown }) => void)[]>();
+
+  constructor(public url: string) {
+    FakeWebSocket.instances.push(this);
+  }
+
+  addEventListener(type: string, fn: (event: { data?: unknown }) => void): void {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
+  }
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data));
+  }
+
+  close(): void {}
+
+  open(): void {
+    this.readyState = FakeWebSocket.OPEN;
+    this.fire("open", {});
+  }
+
+  receive(envelope: unknown): void {
+    this.fire("message", { data: JSON.stringify(envelope) });
+  }
+
+  sentOperations(): { logicalClock: number }[] {
+    return this.sent
+      .filter((env) => env.type === "operation")
+      .map((env) => env.payload as { logicalClock: number });
+  }
+
+  private fire(type: string, event: { data?: unknown }): void {
+    for (const fn of this.listeners.get(type) ?? []) fn(event);
+  }
+}
+
+const DOC = "doc-clock-test";
+
+function remoteInsert(clientId: number, counter: number, value: string): unknown {
+  const id = { clientId, counter };
+  const op: InsertOperation = {
+    kind: "insert",
+    operationId: id,
+    documentId: DOC,
+    clientId,
+    logicalClock: counter,
+    parentElementId: RootID,
+    elementId: id,
+    value,
+  };
+  return JSON.parse(marshalOperation(op));
+}
+
+function envelope(type: string, payload: unknown): unknown {
+  return { type, protocolVersion: 1, documentId: DOC, payload };
+}
+
+function connectedClient(): { client: SyncClient; ws: FakeWebSocket } {
+  const client = new SyncClient(DOC, "ws://test/ws");
+  client.connect();
+  const ws = FakeWebSocket.instances.at(-1)!;
+  ws.open();
+  return { client, ws };
+}
+
+describe("SyncClient Lamport clock (Invariant 12)", () => {
+  beforeEach(() => {
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("observes initial_sync operations before generating local ones", () => {
+    const { client, ws } = connectedClient();
+    ws.receive(envelope("initial_sync", { operations: [remoteInsert(7, 50, "a")], serverSequence: 1 }));
+
+    client.insertAfter(null, "b");
+
+    expect(ws.sentOperations().at(-1)?.logicalClock).toBe(51);
+  });
+
+  it("observes a live operation broadcast", () => {
+    const { client, ws } = connectedClient();
+    ws.receive(envelope("initial_sync", { operations: [], serverSequence: 0 }));
+    ws.receive(envelope("operation", remoteInsert(7, 100, "a")));
+
+    client.insertAfter(null, "b");
+
+    expect(ws.sentOperations().at(-1)?.logicalClock).toBe(101);
+  });
+
+  it("observes the highest clock in an operation_batch", () => {
+    const { client, ws } = connectedClient();
+    ws.receive(envelope("initial_sync", { operations: [], serverSequence: 0 }));
+    ws.receive(envelope("operation_batch", [remoteInsert(7, 30, "a"), remoteInsert(8, 80, "b")]));
+
+    client.insertAfter(null, "c");
+
+    expect(ws.sentOperations().at(-1)?.logicalClock).toBe(81);
+  });
+
+  it("observes sync_response operations", () => {
+    const { client, ws } = connectedClient();
+    ws.receive(envelope("initial_sync", { operations: [], serverSequence: 0 }));
+    ws.receive(envelope("sync_response", { operations: [remoteInsert(7, 40, "a")], serverSequence: 1, hasMore: false }));
+
+    client.insertAfter(null, "b");
+
+    expect(ws.sentOperations().at(-1)?.logicalClock).toBe(41);
+  });
+
+  it("never moves the clock backward when a remote clock is lower", () => {
+    const { client, ws } = connectedClient();
+    ws.receive(envelope("initial_sync", { operations: [], serverSequence: 0 }));
+    client.insertAfter(null, "x"); // 1
+    client.insertAfter(null, "y"); // 2
+    client.insertAfter(null, "z"); // 3
+    ws.receive(envelope("operation", remoteInsert(7, 1, "a")));
+
+    client.insertAfter(null, "w");
+
+    expect(ws.sentOperations().at(-1)?.logicalClock).toBe(4);
+  });
+});

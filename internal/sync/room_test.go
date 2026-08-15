@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"sync-engine/internal/crdt"
@@ -239,6 +240,122 @@ func TestDocumentRoom_HandleOperationBatch(t *testing.T) {
 	}
 	if len(gotOps) != 2 {
 		t.Fatalf("expected 2 operations in the batch, got %d", len(gotOps))
+	}
+}
+
+func TestDocumentRoom_HandleOperation_RejectsForeignDocument(t *testing.T) {
+	persister := newFakePersister()
+	room := newTestRoom(t, persister, "doc-1")
+	sender := newFakeRoomClient("client-1")
+	receiver := newFakeRoomClient("client-2")
+	room.Join(sender)
+	room.Join(receiver)
+
+	op := insertOp(1, 1, crdt.ElementID(crdt.RootID), "doc-2", 'x')
+	err := room.HandleOperation(context.Background(), sender, op, "msg-1")
+	if !errors.Is(err, crdt.ErrDocumentMismatch) {
+		t.Fatalf("HandleOperation error = %v, want ErrDocumentMismatch", err)
+	}
+
+	if ops, _, _, _ := persister.LoadOperationsAfter(context.Background(), "doc-2", 0, 10); len(ops) != 0 {
+		t.Errorf("foreign operation was persisted to doc-2's log: %+v", ops)
+	}
+	if len(sender.received()) != 0 {
+		t.Errorf("sender should not be acknowledged for a rejected operation, got %+v", sender.received())
+	}
+	if len(receiver.received()) != 0 {
+		t.Errorf("rejected operation should not be broadcast, got %+v", receiver.received())
+	}
+}
+
+func TestDocumentRoom_HandleOperationBatch_RejectsForeignDocument_PersistsNothing(t *testing.T) {
+	persister := newFakePersister()
+	room := newTestRoom(t, persister, "doc-1")
+	sender := newFakeRoomClient("client-1")
+	room.Join(sender)
+
+	// The valid operation comes first: the check must reject the batch
+	// before persisting it, not stop partway through.
+	a := insertOp(1, 1, crdt.ElementID(crdt.RootID), "doc-1", 'a')
+	foreign := insertOp(1, 2, crdt.ElementID(crdt.RootID), "doc-2", 'x')
+
+	err := room.HandleOperationBatch(context.Background(), sender, []crdt.Operation{a, foreign}, "batch-1")
+	if !errors.Is(err, crdt.ErrDocumentMismatch) {
+		t.Fatalf("HandleOperationBatch error = %v, want ErrDocumentMismatch", err)
+	}
+
+	for _, doc := range []string{"doc-1", "doc-2"} {
+		if ops, _, _, _ := persister.LoadOperationsAfter(context.Background(), doc, 0, 10); len(ops) != 0 {
+			t.Errorf("%s log has %d operations after a rejected batch, want 0", doc, len(ops))
+		}
+	}
+	if got := room.document.Materialize(); got != "" {
+		t.Errorf("room document = %q after a rejected batch, want empty", got)
+	}
+}
+
+func TestDocumentRoom_HandleOperation_RejectsUnknownParent_DocumentStaysLoadable(t *testing.T) {
+	persister := newFakePersister()
+	room := newTestRoom(t, persister, "doc-1")
+	sender := newFakeRoomClient("client-1")
+	room.Join(sender)
+
+	orphan := insertOp(1, 1, crdt.ElementID{ClientID: 9, Counter: 99}, "doc-1", 'x')
+	err := room.HandleOperation(context.Background(), sender, orphan, "msg-1")
+	if !errors.Is(err, crdt.ErrParentNotFound) {
+		t.Fatalf("HandleOperation error = %v, want ErrParentNotFound", err)
+	}
+
+	if ops, _, _, _ := persister.LoadOperationsAfter(context.Background(), "doc-1", 0, 10); len(ops) != 0 {
+		t.Fatalf("operation with unknown parent was persisted: %+v", ops)
+	}
+	// The real risk: a bad op in the log makes every future room rebuild
+	// (e.g. after a server restart) fail to replay.
+	if _, err := NewDocumentRoom(context.Background(), "doc-1", persister); err != nil {
+		t.Fatalf("document no longer loads after a rejected operation: %v", err)
+	}
+}
+
+func TestDocumentRoom_HandleOperationBatch_ParentInsertedEarlierInSameBatch(t *testing.T) {
+	persister := newFakePersister()
+	room := newTestRoom(t, persister, "doc-1")
+	sender := newFakeRoomClient("client-1")
+	room.Join(sender)
+
+	// b's parent is a, which only exists once the batch's first op is applied.
+	a := insertOp(1, 1, crdt.ElementID(crdt.RootID), "doc-1", 'a')
+	b := insertOp(1, 2, a.ElementID, "doc-1", 'b')
+	if err := room.HandleOperationBatch(context.Background(), sender, []crdt.Operation{a, b}, "batch-1"); err != nil {
+		t.Fatalf("HandleOperationBatch failed: %v", err)
+	}
+	if got := room.document.Materialize(); got != "ab" {
+		t.Errorf("document = %q, want %q", got, "ab")
+	}
+}
+
+func TestDocumentRoom_HandleOperationBatch_UnknownParent_KeepsValidPrefixReplayable(t *testing.T) {
+	persister := newFakePersister()
+	room := newTestRoom(t, persister, "doc-1")
+	sender := newFakeRoomClient("client-1")
+	room.Join(sender)
+
+	a := insertOp(1, 1, crdt.ElementID(crdt.RootID), "doc-1", 'a')
+	orphan := insertOp(1, 2, crdt.ElementID{ClientID: 9, Counter: 99}, "doc-1", 'x')
+	err := room.HandleOperationBatch(context.Background(), sender, []crdt.Operation{a, orphan}, "batch-1")
+	if !errors.Is(err, crdt.ErrParentNotFound) {
+		t.Fatalf("HandleOperationBatch error = %v, want ErrParentNotFound", err)
+	}
+
+	ops, _, _, _ := persister.LoadOperationsAfter(context.Background(), "doc-1", 0, 10)
+	if len(ops) != 1 {
+		t.Fatalf("persisted %d operations, want only the valid one before the orphan", len(ops))
+	}
+	rebuilt, err := NewDocumentRoom(context.Background(), "doc-1", persister)
+	if err != nil {
+		t.Fatalf("document no longer loads: %v", err)
+	}
+	if got := rebuilt.document.Materialize(); got != "a" {
+		t.Errorf("rebuilt document = %q, want %q", got, "a")
 	}
 }
 

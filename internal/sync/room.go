@@ -128,6 +128,14 @@ func (r *DocumentRoom) HandleOperation(ctx context.Context, from RoomClient, op 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	// Validate before persisting: a persisted operation is permanent and
+	// is replayed whenever this room is rebuilt, so one the engine would
+	// reject (wrong document, unknown parent, duplicate element) must
+	// never reach the log -- it would make the document unloadable.
+	if err := r.document.Validate(op); err != nil {
+		return fmt.Errorf("room: rejecting operation: %w", err)
+	}
+
 	sequenceID, err := r.persister.AppendOperation(ctx, op)
 	if err != nil {
 		return fmt.Errorf("room: persisting operation: %w", err)
@@ -149,8 +157,25 @@ func (r *DocumentRoom) HandleOperationBatch(ctx context.Context, from RoomClient
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	// Check the whole batch up front, so a single foreign operation
+	// rejects the batch before any of it is persisted.
+	for i, op := range ops {
+		if err := r.checkDocument(op); err != nil {
+			return fmt.Errorf("room: operation %d of %d in batch: %w", i+1, len(ops), err)
+		}
+	}
+
+	// Each operation is validated against the replica as it stands after
+	// the earlier operations in the batch, since a batch may insert a
+	// character and then build on it. If a later operation is rejected,
+	// the earlier ones stay persisted and applied: they were valid, so
+	// the log stays replayable, and the sender retries the unacked batch
+	// idempotently.
 	var lastSequence int64
 	for i, op := range ops {
+		if err := r.document.Validate(op); err != nil {
+			return fmt.Errorf("room: rejecting operation %d of %d in batch: %w", i+1, len(ops), err)
+		}
 		sequenceID, err := r.persister.AppendOperation(ctx, op)
 		if err != nil {
 			return fmt.Errorf("room: persisting operation %d of %d in batch: %w", i+1, len(ops), err)
@@ -171,6 +196,16 @@ func (r *DocumentRoom) HandleOperationBatch(ctx context.Context, from RoomClient
 		return fmt.Errorf("room: building broadcast batch envelope: %w", err)
 	}
 	r.broadcastEnvelope(from, broadcastEnv, true)
+	return nil
+}
+
+// checkDocument rejects an operation addressed to a document other than
+// this room's. Without it, a client joined to one document could append
+// operations to another document's log.
+func (r *DocumentRoom) checkDocument(op crdt.Operation) error {
+	if op.Document() != r.documentID {
+		return fmt.Errorf("room: operation for document %q sent to room %q: %w", op.Document(), r.documentID, crdt.ErrDocumentMismatch)
+	}
 	return nil
 }
 
