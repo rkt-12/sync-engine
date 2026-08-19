@@ -71,6 +71,12 @@ function envelope(type: string, payload: unknown): unknown {
   return { type, protocolVersion: 1, documentId: DOC, payload };
 }
 
+function clientIdOf(client: SyncClient): string {
+  let id = "";
+  client.subscribe((snap) => (id = snap.clientId))();
+  return id;
+}
+
 function connectedClient(): { client: SyncClient; ws: FakeWebSocket } {
   const client = new SyncClient(DOC, "ws://test/ws");
   client.connect();
@@ -139,5 +145,23 @@ describe("SyncClient Lamport clock (Invariant 12)", () => {
     client.insertAfter(null, "w");
 
     expect(ws.sentOperations().at(-1)?.logicalClock).toBe(4);
+  });
+
+  it("resumes counters above those issued before a reload (stable id + clock)", () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+    });
+
+    const first = connectedClient();
+    first.client.insertAfter(null, "a"); // counter 1
+    first.client.insertAfter(null, "b"); // counter 2
+
+    const second = connectedClient(); // simulated reload: new SyncClient, same storage
+    second.client.insertAfter(null, "c");
+
+    expect(clientIdOf(second.client)).toBe(clientIdOf(first.client));
+    expect(second.ws.sentOperations().at(-1)?.logicalClock).toBe(3);
   });
 });

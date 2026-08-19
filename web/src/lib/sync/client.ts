@@ -10,6 +10,7 @@ import {
   decodeOperationEnvelope,
   decodeSyncResponse,
 } from "@/lib/protocol/codec";
+import { getOrCreateClientId, loadClockHighWater, saveClockHighWater } from "./identity";
 
 /**
  * SyncClient owns one document's local-first editing session: a local
@@ -67,9 +68,11 @@ export class SyncClient {
   constructor(documentId: string, wsUrl: string) {
     this.documentId = documentId;
     this.wsUrl = wsUrl;
-    this.crdtClientId = generateNumericClientId();
+    this.crdtClientId = getOrCreateClientId();
     this.sessionClientId = String(this.crdtClientId);
     this.document = new Document(documentId);
+    // Resume above every counter this replica issued before a reload.
+    this.clock.observe(loadClockHighWater(documentId));
   }
 
   /** Subscribes to snapshot updates; immediately invoked once with the
@@ -98,7 +101,7 @@ export class SyncClient {
    * document). Local-first: applied to the local replica before any
    * network round trip. */
   insertAfter(afterElementId: ElementID | null, value: string): void {
-    const counter = this.clock.next();
+    const counter = this.nextCounter();
     const id = { clientId: this.crdtClientId, counter };
     const op: InsertOperation = {
       kind: "insert",
@@ -115,7 +118,7 @@ export class SyncClient {
 
   /** Deletes the element at targetElementId. Local-first, like insertAfter. */
   deleteElement(targetElementId: ElementID): void {
-    const counter = this.clock.next();
+    const counter = this.nextCounter();
     const op: DeleteOperation = {
       kind: "delete",
       operationId: { clientId: this.crdtClientId, counter },
@@ -140,6 +143,12 @@ export class SyncClient {
   elementIdAtOffset(offset: number): ElementID | null {
     const visible = this.document.visibleSequence();
     return visible[offset] ?? null;
+  }
+
+  private nextCounter(): number {
+    const counter = this.clock.next();
+    saveClockHighWater(this.documentId, counter);
+    return counter;
   }
 
   private snapshot(): SyncClientSnapshot {
@@ -311,13 +320,4 @@ export class SyncClient {
     // If not connected, the operation stays in `pending` and is sent by
     // flushPending() once the next initial_sync completes.
   }
-}
-
-function generateNumericClientId(): number {
-  // Random 31-bit positive integer -- ample collision resistance for a
-  // demo/portfolio session identifier; a production system would use a
-  // server-assigned or otherwise namespaced client id.
-  const arr = new Uint32Array(1);
-  crypto.getRandomValues(arr);
-  return arr[0] % 0x7fffffff;
 }
