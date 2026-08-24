@@ -10,6 +10,7 @@ import {
   decodeOperationEnvelope,
   decodeSyncResponse,
 } from "@/lib/protocol/codec";
+import { defaultPendingStore, PendingStore } from "./pending-store";
 import { getOrCreateClientId, loadClockHighWater, saveClockHighWater } from "./identity";
 
 /**
@@ -23,11 +24,9 @@ import { getOrCreateClientId, loadClockHighWater, saveClockHighWater } from "./i
  * immediately -> render -> send over the wire -> remove from pending on
  * acknowledgement. If the socket isn't open when an edit is made, the
  * operation stays applied locally and in the pending map, and is
- * flushed automatically once a connection re-establishes -- a
- * lightweight preview of Phase 7's formal offline-editing design
- * (IndexedDB persistence, explicit reconnect protocol), NOT that design
- * itself: pending edits here are in-memory only and would be lost on a
- * full page reload while offline. Flagged as a known limitation.
+ * flushed automatically once a connection re-establishes. Pending
+ * operations are also written to IndexedDB (see pending-store.ts), so
+ * they survive a page reload and are re-sent after the next sync.
  */
 
 export type ConnectionStatus = "connecting" | "connected" | "disconnected" | "reconnecting";
@@ -64,8 +63,13 @@ export class SyncClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private lastAckedServerSequence = 0;
+  private readonly store: PendingStore | null;
+  private restored: Promise<void> = Promise.resolve();
+  private restoreDone = true;
+  private storeQueue: Promise<void> = Promise.resolve(); // serializes writes so put/remove keep their order
 
-  constructor(documentId: string, wsUrl: string) {
+  constructor(documentId: string, wsUrl: string, store: PendingStore | null = defaultPendingStore()) {
+    this.store = store;
     this.documentId = documentId;
     this.wsUrl = wsUrl;
     this.crdtClientId = getOrCreateClientId();
@@ -85,6 +89,7 @@ export class SyncClient {
 
   connect(): void {
     this.closedByUser = false;
+    this.restorePending();
     this.openSocket();
   }
 
@@ -229,8 +234,11 @@ export class SyncClient {
         this.applyRemote(operations);
         this.lastAckedServerSequence = serverSequence;
         this.reconnectAttempts = 0;
-        this.setStatus("connected");
-        this.flushPending();
+        this.whenRestored(() => {
+          this.applyRestoredPending();
+          this.setStatus("connected");
+          this.flushPending();
+        });
         break;
       }
 
@@ -249,6 +257,7 @@ export class SyncClient {
       case "acknowledgement": {
         const ack = decodeAcknowledgement(env);
         this.pending.delete(ack.acknowledgedMessageId);
+        this.persist((store) => store.remove(this.documentId, ack.acknowledgedMessageId));
         if (ack.serverSequence > this.lastAckedServerSequence) {
           this.lastAckedServerSequence = ack.serverSequence;
         }
@@ -294,6 +303,56 @@ export class SyncClient {
     this.document.applyBatch(operations);
   }
 
+  /** Loads operations left unacknowledged by an earlier page load into the pending map. */
+  private restorePending(): void {
+    if (!this.store || !this.restoreDone) return;
+    const store = this.store;
+    this.restoreDone = false;
+    this.restored = store
+      .load(this.documentId)
+      .then((entries) => {
+        for (const { messageId, op } of entries) {
+          if (!this.pending.has(messageId)) this.pending.set(messageId, op);
+          this.clock.observe(op.logicalClock);
+        }
+      })
+      .catch((err) => console.error("sync: restoring pending operations failed:", err))
+      .finally(() => {
+        this.restoreDone = true;
+      });
+  }
+
+  /** Runs fn now if restore has finished (keeps the no-store path synchronous), else after it. */
+  private whenRestored(fn: () => void): void {
+    if (this.restoreDone) fn();
+    else void this.restored.then(fn);
+  }
+
+  /**
+   * Restored operations may depend on server operations a fresh replica
+   * did not have until initial_sync, so they are applied only now, in
+   * counter order (an operation's parent never has a higher counter).
+   * Applying an operation already present is a no-op (Invariant 1).
+   */
+  private applyRestoredPending(): void {
+    const ops = [...this.pending.values()].sort((a, b) => a.logicalClock - b.logicalClock);
+    for (const op of ops) {
+      try {
+        this.document.apply(op);
+      } catch (err) {
+        console.error("sync: could not apply restored operation, keeping it queued:", err);
+      }
+    }
+  }
+
+  private persist(write: (store: PendingStore) => Promise<void>): void {
+    const store = this.store;
+    if (!store) return;
+    this.storeQueue = this.storeQueue
+      .then(() => write(store))
+      .catch((err) => console.error("sync: persisting pending operations failed:", err));
+  }
+
   private sendSyncRequest(): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     this.ws.send(
@@ -312,6 +371,7 @@ export class SyncClient {
     this.document.apply(op);
     const messageId = `${this.crdtClientId}-${op.operationId.counter}`;
     this.pending.set(messageId, op);
+    this.persist((store) => store.put(this.documentId, { messageId, op }));
     this.emit();
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {

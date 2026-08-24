@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RootID } from "../crdt/identifier";
 import { InsertOperation } from "../crdt/operation";
 import { marshalOperation } from "../crdt/serialization";
+import "fake-indexeddb/auto";
 import { SyncClient } from "./client";
+import { IndexedDbPendingStore } from "./pending-store";
 
 /**
  * Minimal stand-in for the browser WebSocket: records what the client
@@ -78,7 +80,7 @@ function clientIdOf(client: SyncClient): string {
 }
 
 function connectedClient(): { client: SyncClient; ws: FakeWebSocket } {
-  const client = new SyncClient(DOC, "ws://test/ws");
+  const client = new SyncClient(DOC, "ws://test/ws", null); // null: no IndexedDB, so tests stay isolated
   client.connect();
   const ws = FakeWebSocket.instances.at(-1)!;
   ws.open();
@@ -163,5 +165,42 @@ describe("SyncClient Lamport clock (Invariant 12)", () => {
 
     expect(clientIdOf(second.client)).toBe(clientIdOf(first.client));
     expect(second.ws.sentOperations().at(-1)?.logicalClock).toBe(3);
+  });
+});
+
+describe("SyncClient durable pending queue", () => {
+  beforeEach(() => {
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("re-sends operations from before a reload and drops them once acknowledged", async () => {
+    const store = new IndexedDbPendingStore();
+
+    // First page load: offline edit (socket never opens), then "reload".
+    const before = new SyncClient(DOC, "ws://test/ws", store);
+    before.insertAfter(null, "h");
+    before.insertAfter(null, "i");
+    await new Promise((r) => setTimeout(r, 20)); // let queued IndexedDB writes finish
+
+    const after = new SyncClient(DOC, "ws://test/ws", store);
+    after.connect();
+    const ws = FakeWebSocket.instances.at(-1)!;
+    ws.open();
+    ws.receive(envelope("initial_sync", { operations: [], serverSequence: 0 }));
+    await new Promise((r) => setTimeout(r, 20));
+
+    const sent = ws.sent.filter((e) => e.type === "operation");
+    expect(sent).toHaveLength(2);
+    let text = "";
+    after.subscribe((s) => (text = s.text))();
+    expect(text.length).toBe(2);
+
+    for (const env of sent) {
+      ws.receive({ type: "acknowledgement", protocolVersion: 1, payload: { acknowledgedMessageId: env.messageId, serverSequence: 1 } });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await store.load(DOC)).toHaveLength(0);
   });
 });
