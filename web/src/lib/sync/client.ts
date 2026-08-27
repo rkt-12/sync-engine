@@ -10,6 +10,7 @@ import {
   decodeOperationEnvelope,
   decodeSyncResponse,
 } from "@/lib/protocol/codec";
+import { ConnectionEvent, ConnectionState, transition } from "./state-machine";
 import { defaultPendingStore, PendingStore } from "./pending-store";
 import { getOrCreateClientId, loadClockHighWater, saveClockHighWater } from "./identity";
 
@@ -29,7 +30,7 @@ import { getOrCreateClientId, loadClockHighWater, saveClockHighWater } from "./i
  * they survive a page reload and are re-sent after the next sync.
  */
 
-export type ConnectionStatus = "connecting" | "connected" | "disconnected" | "reconnecting";
+export type ConnectionStatus = ConnectionState;
 
 export interface SyncClientSnapshot {
   text: string;
@@ -58,7 +59,7 @@ export class SyncClient {
   private readonly listeners = new Set<Listener>();
 
   private ws: WebSocket | null = null;
-  private status: ConnectionStatus = "disconnected";
+  private status: ConnectionStatus = "idle";
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
@@ -90,7 +91,7 @@ export class SyncClient {
   connect(): void {
     this.closedByUser = false;
     this.restorePending();
-    this.openSocket();
+    if (this.dispatch("CONNECT")) this.openSocket();
   }
 
   close(): void {
@@ -100,6 +101,7 @@ export class SyncClient {
       this.reconnectTimer = null;
     }
     this.ws?.close();
+    this.dispatch("CLOSE");
   }
 
   /** Inserts value immediately after afterElementId (null = start of
@@ -174,17 +176,24 @@ export class SyncClient {
     for (const listener of this.listeners) listener(snap);
   }
 
-  private setStatus(status: ConnectionStatus): void {
-    this.status = status;
+  /** Moves the connection state machine; an illegal event is logged and ignored. */
+  private dispatch(event: ConnectionEvent): boolean {
+    const next = transition(this.status, event);
+    if (next === null) {
+      console.warn(`sync: ignoring ${event} in state ${this.status}`);
+      return false;
+    }
+    this.status = next;
     this.emit();
+    return true;
   }
 
   private openSocket(): void {
-    this.setStatus(this.reconnectAttempts > 0 ? "reconnecting" : "connecting");
     const ws = new WebSocket(this.wsUrl);
     this.ws = ws;
 
     ws.addEventListener("open", () => {
+      this.dispatch("SOCKET_OPEN");
       ws.send(JSON.stringify(buildJoinDocument(this.documentId, this.sessionClientId)));
     });
 
@@ -194,8 +203,8 @@ export class SyncClient {
 
     ws.addEventListener("close", () => {
       this.ws = null;
-      this.setStatus("disconnected");
       if (!this.closedByUser) {
+        this.dispatch("SOCKET_CLOSE");
         this.scheduleReconnect();
       }
     });
@@ -216,7 +225,7 @@ export class SyncClient {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.reconnectAttempts += 1;
-      this.openSocket();
+      if (this.dispatch("CONNECT")) this.openSocket();
     }, jitter);
   }
 
@@ -236,7 +245,7 @@ export class SyncClient {
         this.reconnectAttempts = 0;
         this.whenRestored(() => {
           this.applyRestoredPending();
-          this.setStatus("connected");
+          this.dispatch(this.pending.size > 0 ? "SYNC_COMPLETE" : "SYNC_COMPLETE_EMPTY");
           this.flushPending();
         });
         break;
@@ -258,6 +267,7 @@ export class SyncClient {
         const ack = decodeAcknowledgement(env);
         this.pending.delete(ack.acknowledgedMessageId);
         this.persist((store) => store.remove(this.documentId, ack.acknowledgedMessageId));
+        if (this.pending.size === 0 && this.status === "flushing") this.dispatch("ALL_ACKED");
         if (ack.serverSequence > this.lastAckedServerSequence) {
           this.lastAckedServerSequence = ack.serverSequence;
         }

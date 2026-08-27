@@ -49,28 +49,32 @@
   background: var(--text-dim);
 }
 
-.status-connected {
+.status-live {
   color: var(--accent);
   border-color: var(--accent-dim);
 }
-.status-connected .statusDot {
+.status-live .statusDot {
   background: var(--accent);
   box-shadow: 0 0 0 3px rgba(79, 209, 197, 0.15);
 }
 
 .status-connecting .statusDot,
-.status-reconnecting .statusDot {
+.status-syncing .statusDot,
+.status-flushing .statusDot {
   background: #d9a441;
 }
 .status-connecting,
-.status-reconnecting {
+.status-syncing,
+.status-flushing {
   color: #d9a441;
 }
 
-.status-disconnected .statusDot {
+.status-idle .statusDot,
+.status-backoff .statusDot {
   background: var(--danger);
 }
-.status-disconnected {
+.status-idle,
+.status-backoff {
   color: var(--danger);
 }
 

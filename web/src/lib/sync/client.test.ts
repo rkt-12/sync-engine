@@ -30,7 +30,14 @@ class FakeWebSocket {
     this.sent.push(JSON.parse(data));
   }
 
-  close(): void {}
+  close(): void {
+    this.readyState = 3;
+    this.fire("close", {});
+  }
+
+  drop(): void {
+    this.close();
+  }
 
   open(): void {
     this.readyState = FakeWebSocket.OPEN;
@@ -202,5 +209,49 @@ describe("SyncClient durable pending queue", () => {
     }
     await new Promise((r) => setTimeout(r, 20));
     expect(await store.load(DOC)).toHaveLength(0);
+  });
+});
+
+describe("SyncClient connection states", () => {
+  beforeEach(() => {
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const statusOf = (client: SyncClient) => {
+    let status = "";
+    client.subscribe((s) => (status = s.connectionStatus))();
+    return status;
+  };
+
+  it("goes connecting -> syncing -> flushing -> live around a pending edit", () => {
+    const client = new SyncClient(DOC, "ws://test/ws", null);
+    expect(statusOf(client)).toBe("idle");
+    client.insertAfter(null, "a"); // offline edit, stays pending
+    client.connect();
+    expect(statusOf(client)).toBe("connecting");
+    const ws = FakeWebSocket.instances.at(-1)!;
+    ws.open();
+    expect(statusOf(client)).toBe("syncing");
+    ws.receive(envelope("initial_sync", { operations: [], serverSequence: 0 }));
+    expect(statusOf(client)).toBe("flushing");
+    const sent = ws.sent.find((e) => e.type === "operation")!;
+    ws.receive({ type: "acknowledgement", protocolVersion: 1, payload: { acknowledgedMessageId: sent.messageId, serverSequence: 1 } });
+    expect(statusOf(client)).toBe("live");
+  });
+
+  it("goes straight to live with nothing pending, and to backoff when the socket drops", () => {
+    vi.useFakeTimers();
+    const { client, ws } = connectedClient();
+    ws.receive(envelope("initial_sync", { operations: [], serverSequence: 0 }));
+    expect(statusOf(client)).toBe("live");
+    ws.drop();
+    expect(statusOf(client)).toBe("backoff");
+    vi.runOnlyPendingTimers();
+    expect(statusOf(client)).toBe("connecting");
+    client.close();
+    expect(statusOf(client)).toBe("idle");
+    vi.useRealTimers();
   });
 });

@@ -13,7 +13,7 @@ export interface UseSyncedDocumentResult extends SyncClientSnapshot {
 
 const initialSnapshot = (documentId: string): SyncClientSnapshot => ({
   text: "",
-  connectionStatus: "connecting",
+  connectionStatus: "idle",
   clientId: "",
   documentId,
   pendingOperationCount: 0,

@@ -8,10 +8,12 @@ import { diffText } from "@/lib/editor/diff";
 import { recordDocumentOpened } from "@/lib/documents/recent";
 
 const STATUS_LABEL: Record<string, string> = {
-  connecting: "Connectingâ€¦",
-  connected: "Connected",
-  reconnecting: "Reconnectingâ€¦",
-  disconnected: "Disconnected",
+  idle: "Offline",
+  connecting: "Connecting…",
+  syncing: "Syncing…",
+  flushing: "Sending edits…",
+  live: "Live",
+  backoff: "Disconnected — retrying",
 };
 
 export default function DocumentEditorPage({ params }: { params: Promise<{ id: string }> }) {
