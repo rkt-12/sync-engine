@@ -255,3 +255,75 @@ describe("SyncClient connection states", () => {
     vi.useRealTimers();
   });
 });
+
+describe("SyncClient incremental reconnect", () => {
+  beforeEach(() => {
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const joinOf = (ws: FakeWebSocket) => ws.sent.find((e) => e.type === "join_document")!.payload;
+  const textOf = (client: SyncClient) => {
+    let text = "";
+    client.subscribe((s) => (text = s.text))();
+    return text;
+  };
+
+  it("joins fresh with no offset, then reconnects asking only for what it missed", () => {
+    const { client, ws } = connectedClient();
+    expect(joinOf(ws)).toEqual({});
+    ws.receive(envelope("initial_sync", { operations: [remoteInsert(7, 1, "a")], serverSequence: 5 }));
+
+    ws.drop();
+    vi.runOnlyPendingTimers();
+    const ws2 = FakeWebSocket.instances.at(-1)!;
+    ws2.open();
+    expect(joinOf(ws2)).toEqual({ lastKnownServerSequence: 5 });
+  });
+
+  it("finishes catch-up across sync_response pages and never moves the sequence backward", () => {
+    const { client, ws } = connectedClient();
+    ws.receive(envelope("initial_sync", { operations: [], serverSequence: 5 }));
+    ws.drop();
+    vi.runOnlyPendingTimers();
+    const ws2 = FakeWebSocket.instances.at(-1)!;
+    ws2.open();
+
+    ws2.receive(envelope("sync_response", { operations: [remoteInsert(7, 1, "a")], serverSequence: 6, hasMore: true }));
+    expect(ws2.sent.at(-1)).toMatchObject({ type: "sync_request", payload: { lastKnownServerSequence: 6 } });
+    ws2.receive(envelope("sync_response", { operations: [remoteInsert(7, 2, "b")], serverSequence: 7, hasMore: false }));
+    let snap = { connectionStatus: "", lastAcknowledgedServerSequence: 0 };
+    client.subscribe((s) => (snap = s))();
+    expect(snap).toMatchObject({ connectionStatus: "live", lastAcknowledgedServerSequence: 7 });
+    expect(textOf(client)).toBe("ba"); // root siblings: higher counter first
+
+    ws2.receive(envelope("sync_response", { operations: [], serverSequence: 0, hasMore: false }));
+    client.subscribe((s) => (snap = s))();
+    expect(snap.lastAcknowledgedServerSequence).toBe(7);
+  });
+
+  it("holds live operations back while syncing, then applies them once catch-up ends", () => {
+    const { client, ws } = connectedClient();
+    ws.receive(envelope("operation", remoteInsert(7, 1, "a"))); // arrives mid-sync
+    expect(textOf(client)).toBe("");
+    ws.receive(envelope("initial_sync", { operations: [], serverSequence: 0 }));
+    expect(textOf(client)).toBe("a");
+  });
+
+  it("sends offline edits after an incremental catch-up", () => {
+    const { client, ws } = connectedClient();
+    ws.receive(envelope("initial_sync", { operations: [], serverSequence: 3 }));
+    ws.drop();
+    client.insertAfter(null, "x"); // typed while disconnected
+    vi.runOnlyPendingTimers();
+    const ws2 = FakeWebSocket.instances.at(-1)!;
+    ws2.open();
+    ws2.receive(envelope("sync_response", { operations: [], serverSequence: 3, hasMore: false }));
+    expect(ws2.sentOperations()).toHaveLength(1);
+  });
+});

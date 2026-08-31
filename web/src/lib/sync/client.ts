@@ -64,6 +64,8 @@ export class SyncClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private lastAckedServerSequence = 0;
+  private hasSynced = false; // replica already holds server state, so a reconnect can catch up incrementally
+  private syncBuffer: Operation[] = []; // live operations received while catching up
   private readonly store: PendingStore | null;
   private restored: Promise<void> = Promise.resolve();
   private restoreDone = true;
@@ -194,7 +196,8 @@ export class SyncClient {
 
     ws.addEventListener("open", () => {
       this.dispatch("SOCKET_OPEN");
-      ws.send(JSON.stringify(buildJoinDocument(this.documentId, this.sessionClientId)));
+      const since = this.hasSynced ? this.lastAckedServerSequence : undefined;
+      ws.send(JSON.stringify(buildJoinDocument(this.documentId, this.sessionClientId, since)));
     });
 
     ws.addEventListener("message", (event) => {
@@ -203,6 +206,7 @@ export class SyncClient {
 
     ws.addEventListener("close", () => {
       this.ws = null;
+      this.syncBuffer = []; // the next catch-up re-delivers anything held back
       if (!this.closedByUser) {
         this.dispatch("SOCKET_CLOSE");
         this.scheduleReconnect();
@@ -241,25 +245,18 @@ export class SyncClient {
       case "initial_sync": {
         const { operations, serverSequence } = decodeInitialSync(env);
         this.applyRemote(operations);
-        this.lastAckedServerSequence = serverSequence;
-        this.reconnectAttempts = 0;
-        this.whenRestored(() => {
-          this.applyRestoredPending();
-          this.dispatch(this.pending.size > 0 ? "SYNC_COMPLETE" : "SYNC_COMPLETE_EMPTY");
-          this.flushPending();
-        });
+        this.advanceServerSequence(serverSequence);
+        this.finishSync();
         break;
       }
 
       case "operation": {
-        this.applyRemote([decodeOperationEnvelope(env)]);
-        this.emit();
+        this.applyLive([decodeOperationEnvelope(env)]);
         break;
       }
 
       case "operation_batch": {
-        this.applyRemote(decodeOperationBatchEnvelope(env));
-        this.emit();
+        this.applyLive(decodeOperationBatchEnvelope(env));
         break;
       }
 
@@ -278,10 +275,14 @@ export class SyncClient {
       case "sync_response": {
         const { operations, hasMore, serverSequence } = decodeSyncResponse(env);
         this.applyRemote(operations);
-        this.lastAckedServerSequence = serverSequence;
-        this.emit();
+        this.advanceServerSequence(serverSequence);
         if (hasMore) {
+          this.emit();
           this.sendSyncRequest();
+        } else if (this.status === "syncing") {
+          this.finishSync();
+        } else {
+          this.emit();
         }
         break;
       }
@@ -311,6 +312,38 @@ export class SyncClient {
       this.clock.observe(op.logicalClock);
     }
     this.document.applyBatch(operations);
+  }
+
+  /** The server reports 0 for an empty page, so the sequence only ever moves forward. */
+  private advanceServerSequence(serverSequence: number): void {
+    if (serverSequence > this.lastAckedServerSequence) this.lastAckedServerSequence = serverSequence;
+  }
+
+  /**
+   * Live broadcasts that arrive while catching up are held back: an
+   * insert's parent may sit in a page not yet received, and the CRDT
+   * needs a parent before its child (docs/synchronization-protocol.md).
+   * The catch-up response contains them anyway; applying twice is a no-op.
+   */
+  private applyLive(operations: Operation[]): void {
+    if (this.status === "syncing") {
+      this.syncBuffer.push(...operations);
+      return;
+    }
+    this.applyRemote(operations);
+    this.emit();
+  }
+
+  /** Last catch-up page applied: replay held-back live operations, restore the pending queue, flush. */
+  private finishSync(): void {
+    this.hasSynced = true;
+    this.reconnectAttempts = 0;
+    this.whenRestored(() => {
+      this.applyRemote(this.syncBuffer.splice(0));
+      this.applyRestoredPending();
+      this.dispatch(this.pending.size > 0 ? "SYNC_COMPLETE" : "SYNC_COMPLETE_EMPTY");
+      this.flushPending();
+    });
   }
 
   /** Loads operations left unacknowledged by an earlier page load into the pending map. */

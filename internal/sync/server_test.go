@@ -89,6 +89,11 @@ type wsClient struct {
 
 func dialTestServer(t *testing.T, url, documentID, clientID string) *wsClient {
 	t.Helper()
+	return dialTestServerWithJoin(t, url, documentID, clientID, protocol.JoinDocumentPayload{})
+}
+
+func dialTestServerWithJoin(t *testing.T, url, documentID, clientID string, join protocol.JoinDocumentPayload) *wsClient {
+	t.Helper()
 	wsURL := "ws" + strings.TrimPrefix(url, "http") + "/ws"
 	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {
@@ -97,7 +102,7 @@ func dialTestServer(t *testing.T, url, documentID, clientID string) *wsClient {
 	c := &wsClient{t: t, conn: conn}
 	t.Cleanup(func() { conn.Close() })
 
-	joinPayload, _ := json.Marshal(protocol.JoinDocumentPayload{})
+	joinPayload, _ := json.Marshal(join)
 	c.send(protocol.Envelope{
 		Type:            protocol.TypeJoinDocument,
 		ProtocolVersion: protocol.CurrentProtocolVersion,
@@ -307,5 +312,54 @@ func TestEndToEnd_TwoClients_ConvergeThroughRealServer(t *testing.T) {
 	}
 	if got := docC.Materialize(); got != "ab" {
 		t.Errorf("client C's reconstructed document = %q, want %q", got, "ab")
+	}
+}
+
+func TestEndToEnd_ReconnectWithOffset_ReceivesOnlyMissedOperations(t *testing.T) {
+	srv, pool := testServer(t)
+	docID := e2eDocumentID(t)
+	createDoc(t, store.NewDocumentStore(pool), docID)
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(srv.ServeWS))
+	defer httpSrv.Close()
+
+	writer := dialTestServer(t, httpSrv.URL, docID, "writer")
+	writer.receiveType(protocol.TypeInitialSync)
+
+	var seqs []int64
+	for i := uint64(1); i <= 3; i++ {
+		op := crdt.InsertOperation{
+			OperationID:     crdt.OperationID{ClientID: 1, Counter: i},
+			DocumentID:      docID,
+			ClientID:        1,
+			LogicalClock:    i,
+			ParentElementID: crdt.ElementID(crdt.RootID),
+			ElementID:       crdt.ElementID{ClientID: 1, Counter: i},
+			Value:           'a',
+		}
+		env, err := protocol.NewOperationEnvelope(docID, "writer", "msg-"+strconv.FormatUint(i, 10), op)
+		if err != nil {
+			t.Fatalf("NewOperationEnvelope failed: %v", err)
+		}
+		writer.send(env)
+		var ack protocol.AcknowledgementPayload
+		if err := json.Unmarshal(writer.receiveType(protocol.TypeAcknowledgement).Payload, &ack); err != nil {
+			t.Fatalf("decoding acknowledgement failed: %v", err)
+		}
+		seqs = append(seqs, ack.ServerSequence)
+	}
+
+	// A reconnecting client that already holds the first operation.
+	reader := dialTestServerWithJoin(t, httpSrv.URL, docID, "reader", protocol.JoinDocumentPayload{LastKnownServerSequence: &seqs[0]})
+	env := reader.receive()
+	if env.Type != protocol.TypeSyncResponse {
+		t.Fatalf("first message after an incremental join = %q, want %q (no initial_sync)", env.Type, protocol.TypeSyncResponse)
+	}
+	ops, highest, hasMore, err := protocol.DecodeSyncResponse(env)
+	if err != nil {
+		t.Fatalf("DecodeSyncResponse failed: %v", err)
+	}
+	if len(ops) != 2 || highest != seqs[2] || hasMore {
+		t.Errorf("got %d ops, highest %d, hasMore %v; want 2 ops, highest %d, hasMore false", len(ops), highest, hasMore, seqs[2])
 	}
 }

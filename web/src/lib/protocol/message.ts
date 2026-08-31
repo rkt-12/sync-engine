@@ -25,7 +25,11 @@ export interface Envelope {
   payload?: unknown;
 }
 
-export type JoinDocumentPayload = Record<string, never>;
+export interface JoinDocumentPayload {
+  /** Set by a reconnecting client that still holds its replica: the server
+   * then answers with sync_response pages instead of a full initial_sync. */
+  lastKnownServerSequence?: number;
+}
 
 export interface InitialSyncPayload {
   operations: unknown[]; // each a canonical crdt Operation JSON object

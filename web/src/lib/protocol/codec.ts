@@ -11,8 +11,12 @@ import {
 } from "./message";
 
 /** Builds a join_document envelope. */
-export function buildJoinDocument(documentId: string, clientId: string): Envelope {
-  const payload: JoinDocumentPayload = {};
+export function buildJoinDocument(
+  documentId: string,
+  clientId: string,
+  lastKnownServerSequence?: number,
+): Envelope {
+  const payload: JoinDocumentPayload = lastKnownServerSequence === undefined ? {} : { lastKnownServerSequence };
   return {
     type: "join_document",
     protocolVersion: CURRENT_PROTOCOL_VERSION,

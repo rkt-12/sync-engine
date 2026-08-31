@@ -56,7 +56,14 @@ type Envelope struct {
 }
 
 // JoinDocumentPayload is the payload for TypeJoinDocument.
-type JoinDocumentPayload struct{}
+//
+// LastKnownServerSequence is set by a client that already holds a replica
+// and only needs what it missed (reconnect). When nil, the server sends a
+// full initial_sync. When set, it answers with sync_response pages after
+// that sequence instead.
+type JoinDocumentPayload struct {
+	LastKnownServerSequence *int64 `json:"lastKnownServerSequence,omitempty"`
+}
 
 // InitialSyncPayload is the payload for TypeInitialSync.
 type InitialSyncPayload struct {

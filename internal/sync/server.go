@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"encoding/json"
 	"context"
 	"errors"
 	"log"
@@ -109,7 +110,11 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 
 	go client.WritePump()
 
-	if err := room.SendInitialSync(ctx, client); err != nil {
+	if after := incrementalJoinOffset(env); after != nil {
+		if err := room.HandleSyncRequest(ctx, client, *after); err != nil {
+			log.Printf("sync: sending incremental sync for document %q: %v", env.DocumentID, err)
+		}
+	} else if err := room.SendInitialSync(ctx, client); err != nil {
 		log.Printf("sync: sending initial_sync for document %q: %v", env.DocumentID, err)
 	}
 
@@ -127,3 +132,20 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 // errFirstMessageMustBeJoin is wrapped into the error envelope sent when
 // a connection's first message isn't join_document.
 var errFirstMessageMustBeJoin = errors.New("the first message on a new connection must be join_document")
+
+// incrementalJoinOffset returns the sequence a reconnecting client already
+// holds, or nil when the join asks for (or malformed input falls back to)
+// a full initial_sync.
+func incrementalJoinOffset(join protocol.Envelope) *int64 {
+	if len(join.Payload) == 0 {
+		return nil
+	}
+	var payload protocol.JoinDocumentPayload
+	if err := json.Unmarshal(join.Payload, &payload); err != nil {
+		return nil
+	}
+	if payload.LastKnownServerSequence == nil || *payload.LastKnownServerSequence < 0 {
+		return nil
+	}
+	return payload.LastKnownServerSequence
+}
