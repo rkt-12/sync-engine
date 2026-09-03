@@ -275,7 +275,7 @@ describe("SyncClient incremental reconnect", () => {
   };
 
   it("joins fresh with no offset, then reconnects asking only for what it missed", () => {
-    const { client, ws } = connectedClient();
+    const { ws } = connectedClient();
     expect(joinOf(ws)).toEqual({});
     ws.receive(envelope("initial_sync", { operations: [remoteInsert(7, 1, "a")], serverSequence: 5 }));
 

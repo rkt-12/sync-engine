@@ -55,7 +55,9 @@ for the authoritative list. Summarized:
 
 Sent once, right after the WebSocket connection is established.
 Requests to join the room for `documentId`. The server responds with
-`initial_sync`. No retry/idempotency concerns beyond the connection
+`initial_sync`, or, when the payload carries `lastKnownServerSequence`
+(a reconnecting client that still holds its replica), with paginated
+`sync_response` messages for everything after that sequence. No retry/idempotency concerns beyond the connection
 itself -- if the connection drops before a response arrives, the
 client reconnects and re-sends `join_document`; joining twice is
 harmless (Phase 5b: `DocumentRoom` membership is a set).

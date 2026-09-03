@@ -24,16 +24,30 @@ work if this project ever grows a peer-to-peer or multi-server mode.
 
 ### Reconnect flow
 
-1. Client reconnects, sends `sync_request{lastKnownServerSeq}`.
-2. Server responds with `sync_response` containing all operations
-   where `sequence_id > lastKnownServerSeq`, paginated if large.
-3. Client applies received operations to its local replica
-   (idempotent per Invariant 1 — safe even on overlap).
-4. Client flushes its local pending-operations queue (edits made while
-   offline) to the server.
-5. Server persists and broadcasts these to other connected clients;
-   the originating client's `lastKnownServerSeq` is only advanced once
-   an operation is durably acknowledged — never optimistically.
+1. Client reopens the socket and sends `join_document`. If its replica
+   already holds server state, the payload carries
+   `lastKnownServerSequence`; a freshly loaded page has an empty replica
+   and omits it.
+2. Server answers an offset join with `sync_response` pages (500 ops
+   each, `hasMore` while more remain), and a join without an offset with
+   one full `initial_sync`. A server that ignores the field still sends
+   `initial_sync`, which the client accepts in the same state.
+3. Client applies each page (idempotent per Invariant 1, so overlap is
+   safe) and asks for the next page from the returned sequence until
+   `hasMore` is false.
+4. Client replays live operations held back during catch-up, re-applies
+   restored pending operations, and flushes the pending queue.
+5. Server persists and broadcasts these to other connected clients. The
+   queue entry is deleted only when its acknowledgement arrives.
+
+`lastKnownServerSequence` only moves forward (an empty page reports 0).
+It advances from `initial_sync`, `sync_response` and acknowledgements.
+Acknowledgements are safe to count because the server persists and
+broadcasts under the room lock, so every operation sequenced before an
+acknowledged one is already ahead of that acknowledgement on the same
+socket. Live broadcasts carry no sequence, so the value can lag during a
+long session; that only means a reconnect re-fetches a few operations
+the replica already has.
 
 ### The three-way race
 
@@ -47,9 +61,60 @@ hold is that step 4 above is never silently lost, and
 hasn't durably received — both are protocol/bookkeeping concerns, not
 CRDT-correctness concerns.
 
-## To Be Defined in Phase 7
+## Client state machine
 
-Exact client-side state machine (states: disconnected, syncing,
-flushing pending, live), exponential-backoff-with-jitter parameters,
-IndexedDB schema for the offline pending-operations queue, and
-handling of `sync_response` pagination for large catch-up sets.
+Defined in `web/src/lib/sync/state-machine.ts`; an event that is not
+legal in the current state is logged and ignored.
+
+| State | Meaning | Leaves on |
+|---|---|---|
+| `idle` | not started, or closed by the user | `CONNECT` -> `connecting` |
+| `connecting` | socket opening | `SOCKET_OPEN` -> `syncing`; `SOCKET_CLOSE` -> `backoff` |
+| `syncing` | joined, catching up | `SYNC_COMPLETE` -> `flushing`; `SYNC_COMPLETE_EMPTY` -> `live`; `SOCKET_CLOSE` -> `backoff` |
+| `flushing` | caught up, pending queue being acknowledged | `ALL_ACKED` -> `live`; `SOCKET_CLOSE` -> `backoff` |
+| `live` | caught up, nothing pending | `SOCKET_CLOSE` -> `backoff` |
+| `backoff` | waiting to retry | `CONNECT` (timer) -> `connecting` |
+
+`CLOSE` returns every started state to `idle`. Editing is allowed in
+every state; it never waits on the network (local-first).
+
+Live `operation` and `operation_batch` messages received in `syncing` are
+buffered and applied after the last catch-up page, because an insert's
+parent may still be in a page that has not arrived. The buffer is
+dropped if the socket closes; the next catch-up re-delivers it.
+
+## Reconnect backoff
+
+Delay = `min(500 ms * 2^attempts, 10 s)`, multiplied by a random factor
+in [0.8, 1.2] so clients that lost the server together do not retry
+together. `attempts` resets to 0 when a catch-up completes.
+
+## Offline persistence
+
+Edits not yet acknowledged are stored in IndexedDB database
+`sync-engine`, object store `pending`, key `[documentId, messageId]`,
+value `{documentId, messageId, op}` where `op` is the canonical
+operation JSON. Writes are serialized so a delete cannot overtake its
+put.
+
+On connect, entries for the document are loaded by document id only,
+never by client id, so operations left by an abandoned tab are re-sent
+by the next tab. Duplicates are harmless: they keep their own
+`(clientId, counter)` id, and the CRDT and the database both treat a
+repeat as a no-op. Restored operations are applied to the replica after
+catch-up, in counter order, because their parents may be server
+operations a fresh replica did not have.
+
+The CRDT client id and the highest counter issued per document are kept
+in `sessionStorage`, so a reload in the same tab never reuses an
+operation id. It is `sessionStorage` rather than `localStorage` because
+two tabs sharing an id would share counters. A duplicated tab inherits
+the id until it reloads (known limit).
+
+## Known limits
+
+- The replica itself is not persisted, so a reload always does a full
+  `initial_sync`; snapshots in Phase 8 are the planned fix.
+- No message-level dedup by `messageId` (a retried message is
+  re-broadcast; harmless).
+- No authentication; client ids can be forged.
