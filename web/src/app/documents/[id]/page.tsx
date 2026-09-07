@@ -9,11 +9,11 @@ import { recordDocumentOpened } from "@/lib/documents/recent";
 
 const STATUS_LABEL: Record<string, string> = {
   idle: "Offline",
-  connecting: "Connecting…",
-  syncing: "Syncing…",
-  flushing: "Sending edits…",
+  connecting: "Connectingâ€¦",
+  syncing: "Syncingâ€¦",
+  flushing: "Sending editsâ€¦",
   live: "Live",
-  backoff: "Disconnected — retrying",
+  backoff: "Disconnected â€” retrying",
 };
 
 export default function DocumentEditorPage({ params }: { params: Promise<{ id: string }> }) {
