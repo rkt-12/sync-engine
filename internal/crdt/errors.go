@@ -10,4 +10,6 @@ var (
 	ErrParentNotFound = errors.New("crdt: parent element not found")
 
 	ErrUnsupportedOperation = errors.New("crdt: unsupported operation type")
+
+	ErrInvalidSnapshot = errors.New("crdt: invalid snapshot")
 )

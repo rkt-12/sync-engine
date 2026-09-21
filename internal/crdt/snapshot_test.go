@@ -3,6 +3,7 @@ package crdt
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"testing"
 )
 
@@ -75,5 +76,56 @@ func mustApply(t *testing.T, d *Document, op Operation) {
 	t.Helper()
 	if err := d.Apply(op); err != nil {
 		t.Fatalf("Apply(%+v) failed: %v", op, err)
+	}
+}
+
+func TestRestoreDocument_RoundTripKeepsEverything(t *testing.T) {
+	d := NewDocument("doc")
+	a := insertOp("doc", 1, 1, ElementID(RootID), 'a')
+	b := insertOp("doc", 2, 1, ElementID(RootID), 'b')
+	c := insertOp("doc", 1, 2, a.ElementID, 'c')
+	for _, op := range []Operation{a, b, c, deleteOp("doc", 2, 2, b.ElementID), deleteOp("doc", 3, 7, ElementID{ClientID: 4, Counter: 4})} {
+		mustApply(t, d, op)
+	}
+
+	data, _ := d.Snapshot()
+	restored, err := RestoreDocument(data)
+	if err != nil {
+		t.Fatalf("RestoreDocument failed: %v", err)
+	}
+	if restored.Materialize() != d.Materialize() {
+		t.Errorf("Materialize = %q, want %q", restored.Materialize(), d.Materialize())
+	}
+	again, _ := restored.Snapshot()
+	if !bytes.Equal(again, data) {
+		t.Errorf("re-snapshot of a restored document differs:\n%s\n%s", again, data)
+	}
+
+	// The restored document keeps working: duplicates stay no-ops, and a
+	// pending delete still fires when its target finally arrives.
+	mustApply(t, restored, a)
+	late := insertOp("doc", 4, 4, ElementID(RootID), 'z')
+	mustApply(t, restored, late)
+	if got := restored.Materialize(); got != "ac" {
+		t.Errorf("after applying the awaited insert, Materialize = %q, want %q (z deleted by the pending tombstone)", got, "ac")
+	}
+}
+
+func TestRestoreDocument_RejectsCorruptSnapshots(t *testing.T) {
+	cases := map[string]string{
+		"not json":        `{`,
+		"wrong version":   `{"version":99,"documentId":"d","elements":[],"appliedOps":[],"pendingTombstones":[]}`,
+		"no document id":  `{"version":1,"documentId":"","elements":[],"appliedOps":[],"pendingTombstones":[]}`,
+		"root as element": `{"version":1,"documentId":"d","elements":[{"id":{"clientId":0,"counter":0},"parent":{"clientId":0,"counter":0},"value":97,"deleted":false}],"appliedOps":[],"pendingTombstones":[]}`,
+		"duplicate":       `{"version":1,"documentId":"d","elements":[{"id":{"clientId":1,"counter":1},"parent":{"clientId":0,"counter":0},"value":97,"deleted":false},{"id":{"clientId":1,"counter":1},"parent":{"clientId":0,"counter":0},"value":98,"deleted":false}],"appliedOps":[],"pendingTombstones":[]}`,
+		"unknown parent":  `{"version":1,"documentId":"d","elements":[{"id":{"clientId":1,"counter":1},"parent":{"clientId":9,"counter":9},"value":97,"deleted":false}],"appliedOps":[],"pendingTombstones":[]}`,
+		"parent cycle":    `{"version":1,"documentId":"d","elements":[{"id":{"clientId":1,"counter":1},"parent":{"clientId":1,"counter":2},"value":97,"deleted":false},{"id":{"clientId":1,"counter":2},"parent":{"clientId":1,"counter":1},"value":98,"deleted":false}],"appliedOps":[],"pendingTombstones":[]}`,
+	}
+	for name, data := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := RestoreDocument([]byte(data)); !errors.Is(err, ErrInvalidSnapshot) {
+				t.Errorf("RestoreDocument error = %v, want ErrInvalidSnapshot", err)
+			}
+		})
 	}
 }

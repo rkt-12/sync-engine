@@ -72,3 +72,58 @@ func (d *Document) Snapshot() ([]byte, error) {
 func sortIdentifiers(ids []Identifier) {
 	sort.Slice(ids, func(i, j int) bool { return ids[i].Less(ids[j]) })
 }
+
+// RestoreDocument rebuilds a Document from Snapshot output. A snapshot
+// is read back from storage, so it is validated like any untrusted
+// input: a corrupt one must be rejected (the caller falls back to
+// replaying the log) and never produce a half-valid document.
+//
+// Checked: format version; a document id; no duplicate elements; every
+// parent present (or root); every element reachable from the root, which
+// rules out parent cycles.
+func RestoreDocument(data []byte) (*Document, error) {
+	var state snapshotState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return nil, fmt.Errorf("%w: decoding: %v", ErrInvalidSnapshot, err)
+	}
+	if state.Version != SnapshotVersion {
+		return nil, fmt.Errorf("%w: version %d, this build reads version %d", ErrInvalidSnapshot, state.Version, SnapshotVersion)
+	}
+	if state.DocumentID == "" {
+		return nil, fmt.Errorf("%w: missing document id", ErrInvalidSnapshot)
+	}
+
+	d := NewDocument(state.DocumentID)
+	for _, e := range state.Elements {
+		id := ElementID(e.ID)
+		if id.IsRoot() {
+			return nil, fmt.Errorf("%w: element has the root id", ErrInvalidSnapshot)
+		}
+		if _, dup := d.elements[id]; dup {
+			return nil, fmt.Errorf("%w: duplicate element %+v", ErrInvalidSnapshot, e.ID)
+		}
+		d.elements[id] = &element{id: id, parent: ElementID(e.Parent), value: e.Value, deleted: e.Deleted}
+	}
+	for _, e := range state.Elements {
+		parent := ElementID(e.Parent)
+		if _, ok := d.elements[parent]; !ok && !parent.IsRoot() {
+			return nil, fmt.Errorf("%w: element %+v has unknown parent %+v", ErrInvalidSnapshot, e.ID, e.Parent)
+		}
+		// Sibling order is a pure function of the identifiers, so the
+		// arrival order of this loop does not matter.
+		d.insertSorted(parent, ElementID(e.ID))
+	}
+	reachable := 0
+	d.walk(ElementID(RootID), func(ElementID, *element) { reachable++ })
+	if reachable != len(d.elements) {
+		return nil, fmt.Errorf("%w: %d of %d elements are unreachable from the root (parent cycle)", ErrInvalidSnapshot, len(d.elements)-reachable, len(d.elements))
+	}
+
+	for _, id := range state.AppliedOps {
+		d.appliedOps[OperationID(id)] = struct{}{}
+	}
+	for _, id := range state.PendingTombstones {
+		d.pendingTombstones[ElementID(id)] = struct{}{}
+	}
+	return d, nil
+}
