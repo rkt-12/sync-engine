@@ -51,10 +51,10 @@ type Server struct {
 // NewServer constructs a Server backed by persister and documents, with
 // rooms torn down roomGracePeriod after becoming empty (see
 // RoomManager).
-func NewServer(persister Persister, documents DocumentCreator, roomGracePeriod time.Duration) *Server {
+func NewServer(persister Persister, documents DocumentCreator, roomGracePeriod time.Duration, roomOpts ...RoomOption) *Server {
 	return &Server{
 		Connections: NewConnectionManager(),
-		Rooms:       NewRoomManager(persister, roomGracePeriod),
+		Rooms:       NewRoomManager(persister, roomGracePeriod, roomOpts...),
 		documents:   documents,
 	}
 }

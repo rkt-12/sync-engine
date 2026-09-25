@@ -3,12 +3,40 @@ package sync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"sync"
+	"time"
 
 	"sync-engine/internal/crdt"
 	"sync-engine/internal/protocol"
+	"sync-engine/internal/store"
 )
+
+// snapshotSaveTimeout bounds one background snapshot write.
+const snapshotSaveTimeout = 10 * time.Second
+
+// SnapshotStore is what a room needs to persist and recover snapshots;
+// *store.SnapshotStore satisfies it. Snapshots are an optimization only:
+// the operation log stays the source of truth (Invariant 8).
+type SnapshotStore interface {
+	SaveSnapshot(ctx context.Context, documentID string, state []byte, includedUpToSeq int64) error
+	LoadSnapshots(ctx context.Context, documentID string) ([]store.Snapshot, error)
+}
+
+// RoomOption configures a DocumentRoom.
+type RoomOption func(*DocumentRoom)
+
+// WithSnapshots makes a room start from the newest valid snapshot and
+// save a new one after every `every` persisted operations. every <= 0
+// keeps loading snapshots but never saves any.
+func WithSnapshots(snapshots SnapshotStore, every int) RoomOption {
+	return func(r *DocumentRoom) {
+		r.snapshots = snapshots
+		r.snapshotEvery = every
+	}
+}
 
 // loadPageSize bounds how many rows a single LoadOperationsAfter call
 // fetches while reconstructing a document's full history
@@ -35,35 +63,102 @@ type DocumentRoom struct {
 	mu       sync.Mutex
 	document *crdt.Document
 	clients  map[string]RoomClient
+
+	// Snapshotting. The invariant: document holds exactly the operations
+	// with sequence_id <= lastSeq, which is what a snapshot records.
+	snapshots     SnapshotStore
+	snapshotEvery int
+	lastSeq       int64
+	opsSinceSnap  int
+	snapSaving    bool // a background save is in flight; skip taking another
+	snapUnsafe    bool // an operation was persisted but not applied; never snapshot this room again
+	snapWG        sync.WaitGroup
 }
 
-// NewDocumentRoom constructs a room for documentID, reconstructing its
-// current CRDT state by replaying every persisted operation
-func NewDocumentRoom(ctx context.Context, documentID string, persister Persister) (*DocumentRoom, error) {
-	ops, _, err := loadAllOperations(ctx, persister, documentID)
-	if err != nil {
-		return nil, fmt.Errorf("room: loading operations for document %q: %w", documentID, err)
-	}
-
-	doc := crdt.NewDocument(documentID)
-	if err := doc.ApplyBatch(ops); err != nil {
-		return nil, fmt.Errorf("room: replaying operations for document %q: %w", documentID, err)
-	}
-
-	return &DocumentRoom{
+// NewDocumentRoom constructs a room for documentID and rebuilds its
+// CRDT state: from the newest restorable snapshot plus the operations
+// after it when snapshots are configured, otherwise (or if no snapshot
+// can be used) by replaying the whole log.
+func NewDocumentRoom(ctx context.Context, documentID string, persister Persister, opts ...RoomOption) (*DocumentRoom, error) {
+	r := &DocumentRoom{
 		documentID: documentID,
 		persister:  persister,
-		document:   doc,
 		clients:    make(map[string]RoomClient),
-	}, nil
+	}
+	for _, opt := range opts {
+		opt(r)
+	}
+
+	doc, seq, err := r.recover(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r.document = doc
+	r.lastSeq = seq
+	return r, nil
+}
+
+// recover returns the document state and the highest sequence it includes.
+func (r *DocumentRoom) recover(ctx context.Context) (*crdt.Document, int64, error) {
+	if r.snapshots != nil {
+		doc, seq, err := r.recoverFromSnapshot(ctx)
+		if err == nil {
+			return doc, seq, nil
+		}
+		// A snapshot is only an optimization, so any problem with it
+		// (corrupt, wrong document, replay failure) falls back to the log.
+		log.Printf("sync: document %q: ignoring snapshots, replaying the full log: %v", r.documentID, err)
+	}
+
+	ops, highest, err := loadOperationsAfter(ctx, r.persister, r.documentID, 0)
+	if err != nil {
+		return nil, 0, fmt.Errorf("room: loading operations for document %q: %w", r.documentID, err)
+	}
+	doc := crdt.NewDocument(r.documentID)
+	if err := doc.ApplyBatch(ops); err != nil {
+		return nil, 0, fmt.Errorf("room: replaying operations for document %q: %w", r.documentID, err)
+	}
+	return doc, highest, nil
+}
+
+// recoverFromSnapshot tries the stored snapshots newest first and
+// replays only the operations after the first one that restores cleanly.
+// It returns an error (and the caller does a full replay) when none do,
+// or when replaying after the chosen one fails.
+func (r *DocumentRoom) recoverFromSnapshot(ctx context.Context) (*crdt.Document, int64, error) {
+	snaps, err := r.snapshots.LoadSnapshots(ctx, r.documentID)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, snap := range snaps {
+		doc, err := crdt.RestoreDocument(snap.State)
+		if err == nil && doc.ID() != r.documentID {
+			err = fmt.Errorf("snapshot is for document %q", doc.ID())
+		}
+		if err != nil {
+			log.Printf("sync: document %q: skipping snapshot v%d: %v", r.documentID, snap.Version, err)
+			continue
+		}
+		ops, highest, err := loadOperationsAfter(ctx, r.persister, r.documentID, snap.IncludedUpToSeq)
+		if err != nil {
+			return nil, 0, err
+		}
+		if err := doc.ApplyBatch(ops); err != nil {
+			return nil, 0, fmt.Errorf("replaying after snapshot v%d: %w", snap.Version, err)
+		}
+		return doc, max(highest, snap.IncludedUpToSeq), nil
+	}
+	return nil, 0, errors.New("no usable snapshot")
 }
 
 // loadAllOperations pages through every persisted operation for documentID via Persister.
 func loadAllOperations(ctx context.Context, persister Persister, documentID string) ([]crdt.Operation, int64, error) {
-	var (
-		all   []crdt.Operation
-		after int64
-	)
+	return loadOperationsAfter(ctx, persister, documentID, 0)
+}
+
+// loadOperationsAfter pages through every operation with sequence_id > after.
+func loadOperationsAfter(ctx context.Context, persister Persister, documentID string, after int64) ([]crdt.Operation, int64, error) {
+	var all []crdt.Operation
 	for {
 		page, highest, hasMore, err := persister.LoadOperationsAfter(ctx, documentID, after, loadPageSize)
 		if err != nil {
@@ -143,12 +238,48 @@ func (r *DocumentRoom) HandleOperation(ctx context.Context, from RoomClient, op 
 
 	if err := r.document.Apply(op); err != nil {
 		// Persisted but not reflected in this room's in-memory cache.
+		r.snapUnsafe = true
 		return fmt.Errorf("room: applying operation to in-memory replica (persisted as seq=%d): %w", sequenceID, err)
 	}
+	r.noteApplied(sequenceID)
 
 	r.acknowledge(from, messageID, sequenceID)
 	r.broadcastOperation(from, messageID, op)
 	return nil
+}
+
+// noteApplied records that the operation persisted as sequenceID is now
+// reflected in the in-memory replica, and saves a snapshot when enough
+// operations have accumulated. The caller holds r.mu.
+func (r *DocumentRoom) noteApplied(sequenceID int64) {
+	r.lastSeq = max(r.lastSeq, sequenceID)
+	r.opsSinceSnap++
+	if r.snapshots == nil || r.snapshotEvery <= 0 || r.opsSinceSnap < r.snapshotEvery || r.snapSaving || r.snapUnsafe {
+		return
+	}
+
+	// Encode under the lock so the bytes and lastSeq describe the same
+	// moment; the slow database write happens outside it.
+	state, err := r.document.Snapshot()
+	if err != nil {
+		log.Printf("sync: document %q: encoding snapshot: %v", r.documentID, err)
+		return
+	}
+	seq := r.lastSeq
+	r.opsSinceSnap = 0
+	r.snapSaving = true
+	r.snapWG.Add(1)
+	go func() {
+		defer r.snapWG.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), snapshotSaveTimeout)
+		defer cancel()
+		if err := r.snapshots.SaveSnapshot(ctx, r.documentID, state, seq); err != nil {
+			log.Printf("sync: document %q: saving snapshot: %v", r.documentID, err)
+		}
+		r.mu.Lock()
+		r.snapSaving = false
+		r.mu.Unlock()
+	}()
 }
 
 // HandleOperationBatch is HandleOperation's counterpart for a batch of
@@ -181,8 +312,10 @@ func (r *DocumentRoom) HandleOperationBatch(ctx context.Context, from RoomClient
 			return fmt.Errorf("room: persisting operation %d of %d in batch: %w", i+1, len(ops), err)
 		}
 		if err := r.document.Apply(op); err != nil {
+			r.snapUnsafe = true
 			return fmt.Errorf("room: applying operation %d of %d in batch (persisted as seq=%d): %w", i+1, len(ops), sequenceID, err)
 		}
+		r.noteApplied(sequenceID)
 		lastSequence = sequenceID
 	}
 

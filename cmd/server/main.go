@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	defaultAddr         = ":8080"
-	defaultRoomGrace    = 30 * time.Second
-	shutdownGracePeriod = 10 * time.Second
-	migrationsDir       = "migrations"
+	defaultAddr          = ":8080"
+	defaultRoomGrace     = 30 * time.Second
+	defaultSnapshotEvery = 1000 // persisted operations between snapshots of a document
+	shutdownGracePeriod  = 10 * time.Second
+	migrationsDir        = "migrations"
 )
 
 func main() {
@@ -54,7 +55,8 @@ func run() error {
 
 	opStore := store.NewOperationStore(pool)
 	docStore := store.NewDocumentStore(pool)
-	syncServer := sync.NewServer(opStore, docStore, defaultRoomGrace)
+	snapStore := store.NewSnapshotStore(pool)
+	syncServer := sync.NewServer(opStore, docStore, defaultRoomGrace, sync.WithSnapshots(snapStore, defaultSnapshotEvery))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", syncServer.ServeWS)

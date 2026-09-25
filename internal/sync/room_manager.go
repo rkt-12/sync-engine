@@ -12,16 +12,18 @@ import (
 type RoomManager struct {
 	persister   Persister
 	gracePeriod time.Duration
+	roomOpts    []RoomOption
 
 	mu      sync.Mutex
 	rooms   map[string]*DocumentRoom
 	closing map[string]*time.Timer
 }
 
-func NewRoomManager(persister Persister, gracePeriod time.Duration) *RoomManager {
+func NewRoomManager(persister Persister, gracePeriod time.Duration, roomOpts ...RoomOption) *RoomManager {
 	return &RoomManager{
 		persister:   persister,
 		gracePeriod: gracePeriod,
+		roomOpts:    roomOpts,
 		rooms:       make(map[string]*DocumentRoom),
 		closing:     make(map[string]*time.Timer),
 	}
@@ -42,7 +44,7 @@ func (m *RoomManager) GetOrCreateRoom(ctx context.Context, documentID string) (*
 		return room, nil
 	}
 
-	room, err := NewDocumentRoom(ctx, documentID, m.persister)
+	room, err := NewDocumentRoom(ctx, documentID, m.persister, m.roomOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("room manager: creating room for document %q: %w", documentID, err)
 	}
