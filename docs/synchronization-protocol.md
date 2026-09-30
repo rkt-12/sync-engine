@@ -118,3 +118,30 @@ the id until it reloads (known limit).
 - No message-level dedup by `messageId` (a retried message is
   re-broadcast; harmless).
 - No authentication; client ids can be forged.
+
+## Snapshots (server side)
+
+A snapshot is the serialized CRDT state of a document plus
+`included_up_to_seq`, the highest operation `sequence_id` it reflects.
+
+- **Taking one.** The room keeps `lastSeq`, the highest sequence applied
+  to its in-memory document, so the document always holds exactly the
+  operations with `sequence_id <= lastSeq`. After every N persisted
+  operations the room encodes the document under its lock and writes the
+  bytes in the background, one write at a time. If an operation is ever
+  persisted but fails to apply, the room stops snapshotting, because
+  `lastSeq` could then claim an operation the state lacks.
+- **Using one.** Building a room loads snapshots newest first, restores
+  the first that validates (right document, no corruption), and replays
+  only operations after its `included_up_to_seq`. If none is usable, or
+  the replay fails, it replays the whole log. A recorded sequence that is
+  too low only repeats idempotent work; too high would lose operations,
+  which the room's `lastSeq` rule prevents.
+- **Clients.** `initial_sync` still sends the full log. Serving a
+  snapshot to clients (and persisting the client replica, which would
+  avoid the full sync after a reload) needs a TypeScript restore and is
+  not done.
+- **Not done.** Log compaction (deleting operations a snapshot covers)
+  is deliberately not implemented: `sync_request` serves operations by
+  sequence, so compaction would need a minimum retained sequence and a
+  snapshot-based answer for clients behind it.

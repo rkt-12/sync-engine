@@ -40,6 +40,14 @@ A snapshot plus all subsequent operations reconstructs the same state
 as replaying the complete operation history.
 `Materialize(Restore(snapshot) + Replay(opsAfter)) == Materialize(Replay(allOps))`
 
+Enforced by `TestSnapshotEquivalence` (internal/crdt): random logs with
+tombstones, repeated deletes, delete-before-insert and retried
+operations, snapshotted at every possible point, restored, and replayed
+with a random early start. Text and the full serialized state must match
+the whole-log replay byte for byte. A snapshot is never trusted over the
+log: a corrupt, foreign or non-replayable snapshot is skipped and the
+room replays the log instead.
+
 **INVARIANT 9 — Presence is not durable state**
 Presence messages (cursor position, online status, selection range)
 never affect durable document state and are never mixed into the

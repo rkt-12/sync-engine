@@ -82,6 +82,13 @@ included Postgres `sequence_id`, and restores state on server startup
 or document room creation by loading the latest snapshot and replaying
 operations after it.
 
+In code: `crdt.Document.Snapshot` / `crdt.RestoreDocument` (deterministic
+JSON, validated on restore), `store.SnapshotStore` (the `snapshots`
+table, newest 3 kept per document), and `sync.WithSnapshots` on the room
+(saves every 1000 persisted operations in `cmd/server`; the write runs
+outside the room lock). See "Snapshots" in
+`docs/synchronization-protocol.md`.
+
 **PostgreSQL Store**
 Durable operation log (source of truth) and snapshot storage
 (optimization only). Never stores mutable "current text" as a column.

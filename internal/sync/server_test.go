@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -361,5 +362,46 @@ func TestEndToEnd_ReconnectWithOffset_ReceivesOnlyMissedOperations(t *testing.T)
 	}
 	if len(ops) != 2 || highest != seqs[2] || hasMore {
 		t.Errorf("got %d ops, highest %d, hasMore %v; want 2 ops, highest %d, hasMore false", len(ops), highest, hasMore, seqs[2])
+	}
+}
+
+func TestEndToEnd_RoomRecoversFromRealSnapshotAndTail(t *testing.T) {
+	_, pool := testServer(t)
+	ctx := context.Background()
+	docID := e2eDocumentID(t)
+	createDoc(t, store.NewDocumentStore(pool), docID)
+	ops, snaps := store.NewOperationStore(pool), store.NewSnapshotStore(pool)
+
+	room, err := NewDocumentRoom(ctx, docID, ops, WithSnapshots(snaps, 10))
+	if err != nil {
+		t.Fatalf("NewDocumentRoom failed: %v", err)
+	}
+	client := newFakeRoomClient("c")
+	room.Join(client)
+	typeText(t, room, client, 1, 1, crdt.ElementID(crdt.RootID), "the quick brown fox jumps over the lazy dog") // 43 ops
+	room.snapWG.Wait()
+
+	stored, err := snaps.LoadSnapshots(ctx, docID)
+	if err != nil || len(stored) == 0 {
+		t.Fatalf("expected snapshots in Postgres, got %d (err %v)", len(stored), err)
+	}
+
+	// A room built from the snapshot + tail and one built from the full
+	// log must agree on the whole state (Invariant 8).
+	fromSnapshot, err := NewDocumentRoom(ctx, docID, ops, WithSnapshots(snaps, 10))
+	if err != nil {
+		t.Fatalf("recovering from snapshot failed: %v", err)
+	}
+	fromLog, err := NewDocumentRoom(ctx, docID, ops)
+	if err != nil {
+		t.Fatalf("recovering from the log failed: %v", err)
+	}
+	a, _ := fromSnapshot.document.Snapshot()
+	b, _ := fromLog.document.Snapshot()
+	if !bytes.Equal(a, b) {
+		t.Error("room recovered from a snapshot differs from a room replayed from the full log")
+	}
+	if got := fromSnapshot.document.Materialize(); got != "the quick brown fox jumps over the lazy dog" {
+		t.Errorf("recovered text = %q", got)
 	}
 }
