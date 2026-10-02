@@ -2,8 +2,11 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -46,4 +49,48 @@ func (s *DocumentStore) DocumentExists(ctx context.Context, id string) (bool, er
 		return false, fmt.Errorf("store: checking document %q: %w", id, err)
 	}
 	return exists, nil
+}
+
+// Document is a document's metadata row.
+type Document struct {
+	ID        string
+	Title     string
+	CreatedAt time.Time
+}
+
+// GetDocument returns the document with this id, and false when none exists.
+func (s *DocumentStore) GetDocument(ctx context.Context, id string) (Document, bool, error) {
+	var d Document
+	err := s.pool.QueryRow(ctx,
+		`SELECT id, title, created_at FROM documents WHERE id = $1`, id,
+	).Scan(&d.ID, &d.Title, &d.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Document{}, false, nil
+	}
+	if err != nil {
+		return Document{}, false, fmt.Errorf("store: loading document %q: %w", id, err)
+	}
+	return d, true, nil
+}
+
+// ListDocuments returns every document, newest first.
+func (s *DocumentStore) ListDocuments(ctx context.Context) ([]Document, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id, title, created_at FROM documents ORDER BY created_at DESC, id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: listing documents: %w", err)
+	}
+	defer rows.Close()
+
+	docs := []Document{}
+	for rows.Next() {
+		var d Document
+		if err := rows.Scan(&d.ID, &d.Title, &d.CreatedAt); err != nil {
+			return nil, fmt.Errorf("store: scanning document row: %w", err)
+		}
+		docs = append(docs, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: reading documents: %w", err)
+	}
+	return docs, nil
 }
