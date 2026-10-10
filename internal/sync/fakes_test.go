@@ -6,6 +6,7 @@ import (
 
 	"sync-engine/internal/crdt"
 	"sync-engine/internal/protocol"
+	"sync-engine/internal/store"
 )
 
 // fakePersister is an in-memory stand-in for *store.OperationStore,
@@ -111,4 +112,33 @@ func (f *fakeRoomClient) isClosed() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.closed
+}
+
+// LoadHistory and LatestSequence make fakePersister a history.Source.
+func (p *fakePersister) LoadHistory(ctx context.Context, documentID string, after, upTo int64, limit int) ([]store.HistoryEntry, bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	var out []store.HistoryEntry
+	for _, op := range p.opsByDoc[documentID] {
+		seq := p.seqByOpID[op.ID()]
+		if seq <= after || (upTo > 0 && seq > upTo) {
+			continue
+		}
+		if len(out) == limit {
+			return out, true, nil
+		}
+		out = append(out, store.HistoryEntry{Sequence: seq, Operation: op})
+	}
+	return out, false, nil
+}
+
+func (p *fakePersister) LatestSequence(ctx context.Context, documentID string) (int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var latest int64
+	for _, op := range p.opsByDoc[documentID] {
+		latest = max(latest, p.seqByOpID[op.ID()])
+	}
+	return latest, nil
 }

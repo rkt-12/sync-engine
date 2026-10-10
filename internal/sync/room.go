@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"sync-engine/internal/crdt"
+	"sync-engine/internal/history"
 	"sync-engine/internal/protocol"
 	"sync-engine/internal/store"
 )
@@ -23,6 +24,12 @@ const snapshotSaveTimeout = 10 * time.Second
 type SnapshotStore interface {
 	SaveSnapshot(ctx context.Context, documentID string, state []byte, includedUpToSeq int64) error
 	LoadSnapshots(ctx context.Context, documentID string) ([]store.Snapshot, error)
+}
+
+// WithHistory gives the room read access to its document's log, which
+// Revert needs to reconstruct a past version.
+func WithHistory(src history.Source) RoomOption {
+	return func(r *DocumentRoom) { r.history = src }
 }
 
 // RoomOption configures a DocumentRoom.
@@ -66,6 +73,7 @@ type DocumentRoom struct {
 
 	// Snapshotting. The invariant: document holds exactly the operations
 	// with sequence_id <= lastSeq, which is what a snapshot records.
+	history       history.Source
 	snapshots     SnapshotStore
 	snapshotEvery int
 	lastSeq       int64
@@ -406,4 +414,76 @@ func (r *DocumentRoom) broadcastEnvelope(from RoomClient, env protocol.Envelope,
 			client.Close("slow consumer: could not deliver broadcast")
 		}
 	}
+}
+
+// ErrHistoryUnavailable is returned by Revert on a room built without WithHistory.
+var ErrHistoryUnavailable = errors.New("room: history is not configured")
+
+// RevertResult describes a completed revert.
+type RevertResult struct {
+	Appended       int   // operations added to the log; 0 when the document already read that way
+	LatestSequence int64 // highest sequence in the log afterwards
+}
+
+// Revert makes the document read the way it did once the operations up
+// to toSequence had been applied. It never edits or removes history: the
+// difference is written as new operations (history.PlanRevert), persisted
+// and applied like any edit, then broadcast to every connected client, so
+// the revert is itself a point in the log that can be reverted.
+//
+// If it fails part-way, the operations already written stay: each was
+// valid, and calling Revert again plans only what is still missing.
+func (r *DocumentRoom) Revert(ctx context.Context, toSequence int64) (RevertResult, error) {
+	if r.history == nil {
+		return RevertResult{}, ErrHistoryUnavailable
+	}
+
+	// The past is immutable, so the target is built outside the lock and
+	// editing is not held up while it is reconstructed.
+	var snaps history.Snapshots
+	if r.snapshots != nil {
+		snaps = r.snapshots
+	}
+	target, err := history.StateAt(ctx, r.history, snaps, r.documentID, toSequence)
+	if err != nil {
+		return RevertResult{}, fmt.Errorf("room: reading version %d: %w", toSequence, err)
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	first := r.document.MaxCounter() + 1
+	plan, err := history.PlanRevert(r.document, target, history.RevertClientID, first)
+	if err != nil {
+		return RevertResult{}, fmt.Errorf("room: planning revert to %d: %w", toSequence, err)
+	}
+
+	for i, op := range plan {
+		if err := r.document.Validate(op); err != nil {
+			return RevertResult{}, fmt.Errorf("room: revert operation %d of %d rejected: %w", i+1, len(plan), err)
+		}
+		sequenceID, err := r.persister.AppendOperation(ctx, op)
+		if err != nil {
+			return RevertResult{}, fmt.Errorf("room: persisting revert operation %d of %d: %w", i+1, len(plan), err)
+		}
+		if err := r.document.Apply(op); err != nil {
+			r.snapUnsafe = true
+			return RevertResult{}, fmt.Errorf("room: applying revert operation %d of %d (persisted as seq=%d): %w", i+1, len(plan), sequenceID, err)
+		}
+		r.noteApplied(sequenceID)
+	}
+
+	if len(plan) > 0 {
+		messageID := fmt.Sprintf("revert-%d-%d", toSequence, first)
+		env, err := protocol.NewOperationBatchEnvelope(r.documentID, "server", messageID, plan)
+		if err != nil {
+			return RevertResult{}, fmt.Errorf("room: building revert broadcast: %w", err)
+		}
+		for _, client := range r.clients {
+			if !client.Enqueue(env) {
+				client.Close("slow consumer: could not deliver revert")
+			}
+		}
+	}
+	return RevertResult{Appended: len(plan), LatestSequence: r.lastSeq}, nil
 }
