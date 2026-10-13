@@ -48,6 +48,11 @@ the whole-log replay byte for byte. A snapshot is never trusted over the
 log: a corrupt, foreign or non-replayable snapshot is skipped and the
 room replays the log instead.
 
+**Append-only history (a consequence of 3 and 6)**
+Nothing edits or removes an operation once it is in the log. Time travel
+only reads it; revert only appends operations (`TestRoomRevert_AppendsOperationsKeepsHistoryAndBroadcasts`
+checks the earlier entries are unchanged afterwards).
+
 **INVARIANT 9 — Presence is not durable state**
 Presence messages (cursor position, online status, selection range)
 never affect durable document state and are never mixed into the

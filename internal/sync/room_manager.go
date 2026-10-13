@@ -81,3 +81,15 @@ func (m *RoomManager) RoomCount() int {
 	defer m.mu.Unlock()
 	return len(m.rooms)
 }
+
+// Revert reverts documentID to the version at toSequence, using its live
+// room or creating one for the duration of the call. A room created only
+// for this is torn down after the usual grace period once nobody is in it.
+func (m *RoomManager) Revert(ctx context.Context, documentID string, toSequence int64) (RevertResult, error) {
+	room, err := m.GetOrCreateRoom(ctx, documentID)
+	if err != nil {
+		return RevertResult{}, err
+	}
+	defer m.NotifyClientLeft(documentID)
+	return room.Revert(ctx, toSequence)
+}

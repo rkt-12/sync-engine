@@ -115,7 +115,10 @@ func (r *DocumentRoom) recover(ctx context.Context) (*crdt.Document, int64, erro
 		}
 		// A snapshot is only an optimization, so any problem with it
 		// (corrupt, wrong document, replay failure) falls back to the log.
-		log.Printf("sync: document %q: ignoring snapshots, replaying the full log: %v", r.documentID, err)
+		// Having no snapshot yet is the normal case and not worth a log line.
+		if !errors.Is(err, errNoUsableSnapshot) {
+			log.Printf("sync: document %q: ignoring snapshots, replaying the full log: %v", r.documentID, err)
+		}
 	}
 
 	ops, highest, err := loadOperationsAfter(ctx, r.persister, r.documentID, 0)
@@ -128,6 +131,8 @@ func (r *DocumentRoom) recover(ctx context.Context) (*crdt.Document, int64, erro
 	}
 	return doc, highest, nil
 }
+
+var errNoUsableSnapshot = errors.New("no usable snapshot")
 
 // recoverFromSnapshot tries the stored snapshots newest first and
 // replays only the operations after the first one that restores cleanly.
@@ -156,7 +161,7 @@ func (r *DocumentRoom) recoverFromSnapshot(ctx context.Context) (*crdt.Document,
 		}
 		return doc, max(highest, snap.IncludedUpToSeq), nil
 	}
-	return nil, 0, errors.New("no usable snapshot")
+	return nil, 0, errNoUsableSnapshot
 }
 
 // loadAllOperations pages through every persisted operation for documentID via Persister.

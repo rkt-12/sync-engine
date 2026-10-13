@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"sync-engine/internal/api"
 	"sync-engine/internal/store"
 	"sync-engine/internal/sync"
 )
@@ -56,10 +57,14 @@ func run() error {
 	opStore := store.NewOperationStore(pool)
 	docStore := store.NewDocumentStore(pool)
 	snapStore := store.NewSnapshotStore(pool)
-	syncServer := sync.NewServer(opStore, docStore, defaultRoomGrace, sync.WithSnapshots(snapStore, defaultSnapshotEvery))
+	syncServer := sync.NewServer(opStore, docStore, defaultRoomGrace,
+		sync.WithSnapshots(snapStore, defaultSnapshotEvery),
+		sync.WithHistory(opStore),
+	)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", syncServer.ServeWS)
+	api.New(docStore, opStore, snapStore, syncServer.Rooms).Register(mux)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("ok"))
@@ -106,6 +111,12 @@ func run() error {
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if r.Method == http.MethodOptions { // preflight for the JSON POSTs of the REST API
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }

@@ -89,6 +89,14 @@ table, newest 3 kept per document), and `sync.WithSnapshots` on the room
 outside the room lock). See "Snapshots" in
 `docs/synchronization-protocol.md`.
 
+**History and REST API**
+`internal/history` reads a document's past: `StateAt` rebuilds the state
+at any log sequence (nearest snapshot, then replay) and `PlanRevert`
+turns the difference between now and then into new operations. A revert
+runs through the room like an edit (persisted, applied, broadcast), so
+history is only ever appended to. `internal/api` exposes this over
+HTTP; see `docs/rest-api.md`.
+
 **PostgreSQL Store**
 Durable operation log (source of truth) and snapshot storage
 (optimization only). Never stores mutable "current text" as a column.
