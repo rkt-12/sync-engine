@@ -33,8 +33,16 @@ func HandleEnvelope(ctx context.Context, room *DocumentRoom, from *Client, env p
 			err = room.HandleSyncRequest(ctx, from, payload.LastKnownServerSequence)
 		}
 
-	case protocol.TypePresenceUpdate, protocol.TypeCursorUpdate:
-		room.BroadcastEphemeral(from, env)
+	case protocol.TypeCursorUpdate:
+		var cursor protocol.CursorUpdatePayload
+		if cursor, err = protocol.DecodeCursorUpdate(env); err == nil {
+			room.HandleCursorUpdate(from, cursor)
+		}
+
+	case protocol.TypePresenceUpdate:
+		// Presence is announced by the server from connection events
+		// (Join/Leave); a client's own presence_update is ignored, so it
+		// cannot spoof anyone's status.
 
 	case protocol.TypePing:
 		from.Enqueue(protocol.Envelope{

@@ -9,5 +9,7 @@ var (
 
 	ErrMissingField = errors.New("protocol: missing required field")
 
+	ErrInvalidPayload = errors.New("protocol: invalid payload")
+
 	ErrMessageTooLarge = errors.New("protocol: message exceeds maximum size")
 )

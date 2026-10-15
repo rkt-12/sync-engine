@@ -216,3 +216,49 @@ func decodeOperations(raw []json.RawMessage) ([]crdt.Operation, error) {
 	}
 	return ops, nil
 }
+
+// NewPresenceEnvelope builds a server-originated presence_update about clientID.
+func NewPresenceEnvelope(documentID, clientID string, status PresenceStatus) (Envelope, error) {
+	payload, err := json.Marshal(PresenceUpdatePayload{Status: status})
+	if err != nil {
+		return Envelope{}, fmt.Errorf("protocol: encoding presence payload: %w", err)
+	}
+	return Envelope{
+		Type:            TypePresenceUpdate,
+		ProtocolVersion: CurrentProtocolVersion,
+		DocumentID:      documentID,
+		ClientID:        clientID,
+		Payload:         payload,
+	}, nil
+}
+
+// NewCursorEnvelope builds a cursor_update envelope carrying clientID's cursor.
+func NewCursorEnvelope(documentID, clientID string, cursor CursorUpdatePayload) (Envelope, error) {
+	payload, err := json.Marshal(cursor)
+	if err != nil {
+		return Envelope{}, fmt.Errorf("protocol: encoding cursor payload: %w", err)
+	}
+	return Envelope{
+		Type:            TypeCursorUpdate,
+		ProtocolVersion: CurrentProtocolVersion,
+		DocumentID:      documentID,
+		ClientID:        clientID,
+		Payload:         payload,
+	}, nil
+}
+
+// DecodeCursorUpdate extracts and validates the cursor of a cursor_update.
+// A cursor is anchored to an element id, never a numeric index. The root
+// (start of document) is {0,0}; any real element has both parts non-zero,
+// so a half-zero id is malformed.
+func DecodeCursorUpdate(env Envelope) (CursorUpdatePayload, error) {
+	var c CursorUpdatePayload
+	if err := json.Unmarshal(env.Payload, &c); err != nil {
+		return CursorUpdatePayload{}, fmt.Errorf("protocol: decoding cursor payload: %w", err)
+	}
+	if (c.AfterElementIDClient == 0) != (c.AfterElementIDCounter == 0) {
+		return CursorUpdatePayload{}, fmt.Errorf("%w: cursor element id {%d,%d} is neither the root nor a real element",
+			ErrInvalidPayload, c.AfterElementIDClient, c.AfterElementIDCounter)
+	}
+	return c, nil
+}

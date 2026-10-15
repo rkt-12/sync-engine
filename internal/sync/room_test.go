@@ -95,12 +95,12 @@ func TestDocumentRoom_HandleOperation_AcksAndBroadcasts(t *testing.T) {
 		t.Fatalf("HandleOperation failed: %v", err)
 	}
 
-	senderMsgs := sender.received()
+	senderMsgs := sender.receivedData()
 	if len(senderMsgs) != 1 || senderMsgs[0].Type != protocol.TypeAcknowledgement {
 		t.Fatalf("expected sender to receive exactly 1 acknowledgement, got %+v", senderMsgs)
 	}
 
-	receiverMsgs := receiver.received()
+	receiverMsgs := receiver.receivedData()
 	if len(receiverMsgs) != 1 || receiverMsgs[0].Type != protocol.TypeOperation {
 		t.Fatalf("expected receiver to receive exactly 1 operation broadcast, got %+v", receiverMsgs)
 	}
@@ -126,7 +126,7 @@ func TestDocumentRoom_HandleOperation_DoesNotBroadcastToSender(t *testing.T) {
 		t.Fatalf("HandleOperation failed: %v", err)
 	}
 
-	msgs := sender.received()
+	msgs := sender.receivedData()
 	for _, m := range msgs {
 		if m.Type == protocol.TypeOperation {
 			t.Errorf("sender should not receive its own operation as a broadcast, got %+v", m)
@@ -175,7 +175,7 @@ func TestDocumentRoom_HandleOperation_DuplicateMessage_Idempotent(t *testing.T) 
 	// its materialized content, even though it received two broadcast
 	// envelopes -- applying the second is a harmless no-op on their side.
 	opCount := 0
-	for _, m := range receiver.received() {
+	for _, m := range receiver.receivedData() {
 		if m.Type == protocol.TypeOperation {
 			opCount++
 		}
@@ -230,7 +230,7 @@ func TestDocumentRoom_HandleOperationBatch(t *testing.T) {
 		t.Errorf("document = %q, want %q", got, "ab")
 	}
 
-	receiverMsgs := receiver.received()
+	receiverMsgs := receiver.receivedData()
 	if len(receiverMsgs) != 1 || receiverMsgs[0].Type != protocol.TypeOperationBatch {
 		t.Fatalf("expected receiver to get exactly 1 operation_batch envelope, got %+v", receiverMsgs)
 	}
@@ -260,11 +260,11 @@ func TestDocumentRoom_HandleOperation_RejectsForeignDocument(t *testing.T) {
 	if ops, _, _, _ := persister.LoadOperationsAfter(context.Background(), "doc-2", 0, 10); len(ops) != 0 {
 		t.Errorf("foreign operation was persisted to doc-2's log: %+v", ops)
 	}
-	if len(sender.received()) != 0 {
-		t.Errorf("sender should not be acknowledged for a rejected operation, got %+v", sender.received())
+	if len(sender.receivedData()) != 0 {
+		t.Errorf("sender should not be acknowledged for a rejected operation, got %+v", sender.receivedData())
 	}
-	if len(receiver.received()) != 0 {
-		t.Errorf("rejected operation should not be broadcast, got %+v", receiver.received())
+	if len(receiver.receivedData()) != 0 {
+		t.Errorf("rejected operation should not be broadcast, got %+v", receiver.receivedData())
 	}
 }
 
@@ -379,7 +379,7 @@ func TestDocumentRoom_HandleSyncRequest_ReturnsOperationsAfterOffset(t *testing.
 		t.Fatalf("HandleSyncRequest failed: %v", err)
 	}
 
-	msgs := client.received()
+	msgs := client.receivedData()
 	if len(msgs) != 1 || msgs[0].Type != protocol.TypeSyncResponse {
 		t.Fatalf("expected exactly 1 sync_response, got %+v", msgs)
 	}
@@ -434,7 +434,7 @@ func TestDocumentRoom_SendInitialSync(t *testing.T) {
 		t.Fatalf("SendInitialSync failed: %v", err)
 	}
 
-	msgs := client.received()
+	msgs := client.receivedData()
 	if len(msgs) != 1 || msgs[0].Type != protocol.TypeInitialSync {
 		t.Fatalf("expected exactly 1 initial_sync envelope, got %+v", msgs)
 	}

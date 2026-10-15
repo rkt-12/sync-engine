@@ -353,6 +353,9 @@ func TestEndToEnd_ReconnectWithOffset_ReceivesOnlyMissedOperations(t *testing.T)
 	// A reconnecting client that already holds the first operation.
 	reader := dialTestServerWithJoin(t, httpSrv.URL, docID, "reader", protocol.JoinDocumentPayload{LastKnownServerSequence: &seqs[0]})
 	env := reader.receive()
+	for env.Type == protocol.TypePresenceUpdate { // peers announced before the catch-up
+		env = reader.receive()
+	}
 	if env.Type != protocol.TypeSyncResponse {
 		t.Fatalf("first message after an incremental join = %q, want %q (no initial_sync)", env.Type, protocol.TypeSyncResponse)
 	}

@@ -142,3 +142,15 @@ func (p *fakePersister) LatestSequence(ctx context.Context, documentID string) (
 	}
 	return latest, nil
 }
+
+// receivedData is received() without presence and cursor messages, for
+// tests about the document-operation path.
+func (f *fakeRoomClient) receivedData() []protocol.Envelope {
+	var out []protocol.Envelope
+	for _, env := range f.received() {
+		if env.Type != protocol.TypePresenceUpdate && env.Type != protocol.TypeCursorUpdate {
+			out = append(out, env)
+		}
+	}
+	return out
+}

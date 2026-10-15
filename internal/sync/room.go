@@ -71,6 +71,11 @@ type DocumentRoom struct {
 	document *crdt.Document
 	clients  map[string]RoomClient
 
+	// cursors is each connected client's last reported cursor. It is
+	// ephemeral room memory only: never persisted, never part of the
+	// document (Invariant 9), and gone when the client leaves.
+	cursors map[string]protocol.CursorUpdatePayload
+
 	// Snapshotting. The invariant: document holds exactly the operations
 	// with sequence_id <= lastSeq, which is what a snapshot records.
 	history       history.Source
@@ -92,6 +97,7 @@ func NewDocumentRoom(ctx context.Context, documentID string, persister Persister
 		documentID: documentID,
 		persister:  persister,
 		clients:    make(map[string]RoomClient),
+		cursors:    make(map[string]protocol.CursorUpdatePayload),
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -185,24 +191,80 @@ func loadOperationsAfter(ctx context.Context, persister Persister, documentID st
 	}
 }
 
-// Join registers client in the room.
+// Join registers client in the room and sets up presence: the newcomer
+// is told who is already here (and where their cursors are), and everyone
+// else is told the newcomer joined. The server is the only source of
+// presence, so a client cannot claim another client's id or announce
+// someone's departure.
 func (r *DocumentRoom) Join(client RoomClient) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if old, exists := r.clients[client.ClientID()]; exists {
+	id := client.ClientID()
+	if old, exists := r.clients[id]; exists {
 		old.Close("duplicate connection: replaced by a newer connection for the same client")
 	}
-	r.clients[client.ClientID()] = client
+
+	for peerID := range r.clients {
+		if peerID == id {
+			continue
+		}
+		r.sendPresence(client, peerID, protocol.PresenceJoined)
+		if cursor, ok := r.cursors[peerID]; ok {
+			r.sendCursor(client, peerID, cursor)
+		}
+	}
+	r.clients[id] = client
+	delete(r.cursors, id) // a replacing connection starts without a stale cursor
+
+	if env, err := protocol.NewPresenceEnvelope(r.documentID, id, protocol.PresenceJoined); err == nil {
+		r.broadcastEnvelope(client, env, false)
+	}
 }
 
-// Leave unregisters client, but only if it is still the currently registered client for its ClientID
+// Leave unregisters client, but only if it is still the currently
+// registered client for its ClientID, and tells the others it left.
 func (r *DocumentRoom) Leave(client RoomClient) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if current, exists := r.clients[client.ClientID()]; exists && current == client {
-		delete(r.clients, client.ClientID())
+	id := client.ClientID()
+	if current, exists := r.clients[id]; exists && current == client {
+		delete(r.clients, id)
+		delete(r.cursors, id)
+		if env, err := protocol.NewPresenceEnvelope(r.documentID, id, protocol.PresenceLeft); err == nil {
+			r.broadcastEnvelope(client, env, false)
+		}
+	}
+}
+
+// HandleCursorUpdate records from's cursor and relays it to the others.
+// The relayed envelope is rebuilt with the connection's own id, never the
+// one the sender wrote in its envelope. Ephemeral and lossy (Invariant 9):
+// it touches no persistence, and a slow client misses it instead of being closed.
+func (r *DocumentRoom) HandleCursorUpdate(from RoomClient, cursor protocol.CursorUpdatePayload) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	id := from.ClientID()
+	if current, ok := r.clients[id]; !ok || current != from {
+		return // a replaced or departed connection no longer speaks for this id
+	}
+	r.cursors[id] = cursor
+	if env, err := protocol.NewCursorEnvelope(r.documentID, id, cursor); err == nil {
+		r.broadcastEnvelope(from, env, false)
+	}
+}
+
+func (r *DocumentRoom) sendPresence(to RoomClient, aboutClientID string, status protocol.PresenceStatus) {
+	if env, err := protocol.NewPresenceEnvelope(r.documentID, aboutClientID, status); err == nil {
+		to.Enqueue(env) // dropping presence for a slow client is fine
+	}
+}
+
+func (r *DocumentRoom) sendCursor(to RoomClient, aboutClientID string, cursor protocol.CursorUpdatePayload) {
+	if env, err := protocol.NewCursorEnvelope(r.documentID, aboutClientID, cursor); err == nil {
+		to.Enqueue(env)
 	}
 }
 
