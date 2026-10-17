@@ -15,6 +15,12 @@ import (
 	"sync-engine/internal/store"
 )
 
+// cursorMinInterval is the shortest gap between two cursor updates from
+// one client that the room relays. Typing and arrow-key repeat can fire
+// dozens of selection changes a second; peers only need a smooth
+// position, and every relayed update costs a write to every other client.
+const cursorMinInterval = 50 * time.Millisecond
+
 // snapshotSaveTimeout bounds one background snapshot write.
 const snapshotSaveTimeout = 10 * time.Second
 
@@ -74,7 +80,9 @@ type DocumentRoom struct {
 	// cursors is each connected client's last reported cursor. It is
 	// ephemeral room memory only: never persisted, never part of the
 	// document (Invariant 9), and gone when the client leaves.
-	cursors map[string]protocol.CursorUpdatePayload
+	cursors      map[string]protocol.CursorUpdatePayload
+	cursorSentAt map[string]time.Time // when each client's cursor was last relayed
+	now          func() time.Time     // replaced in tests
 
 	// Snapshotting. The invariant: document holds exactly the operations
 	// with sequence_id <= lastSeq, which is what a snapshot records.
@@ -98,6 +106,9 @@ func NewDocumentRoom(ctx context.Context, documentID string, persister Persister
 		persister:  persister,
 		clients:    make(map[string]RoomClient),
 		cursors:    make(map[string]protocol.CursorUpdatePayload),
+
+		cursorSentAt: make(map[string]time.Time),
+		now:          time.Now,
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -216,6 +227,7 @@ func (r *DocumentRoom) Join(client RoomClient) {
 	}
 	r.clients[id] = client
 	delete(r.cursors, id) // a replacing connection starts without a stale cursor
+	delete(r.cursorSentAt, id)
 
 	if env, err := protocol.NewPresenceEnvelope(r.documentID, id, protocol.PresenceJoined); err == nil {
 		r.broadcastEnvelope(client, env, false)
@@ -232,13 +244,15 @@ func (r *DocumentRoom) Leave(client RoomClient) {
 	if current, exists := r.clients[id]; exists && current == client {
 		delete(r.clients, id)
 		delete(r.cursors, id)
+		delete(r.cursorSentAt, id)
 		if env, err := protocol.NewPresenceEnvelope(r.documentID, id, protocol.PresenceLeft); err == nil {
 			r.broadcastEnvelope(client, env, false)
 		}
 	}
 }
 
-// HandleCursorUpdate records from's cursor and relays it to the others.
+// HandleCursorUpdate records from's cursor and relays it to the others
+// (at most one relay per cursorMinInterval per client).
 // The relayed envelope is rebuilt with the connection's own id, never the
 // one the sender wrote in its envelope. Ephemeral and lossy (Invariant 9):
 // it touches no persistence, and a slow client misses it instead of being closed.
@@ -250,7 +264,16 @@ func (r *DocumentRoom) HandleCursorUpdate(from RoomClient, cursor protocol.Curso
 	if current, ok := r.clients[id]; !ok || current != from {
 		return // a replaced or departed connection no longer speaks for this id
 	}
+	// The latest position is always remembered, so a newcomer sees where
+	// the client is now; only the relay to existing peers is throttled.
+	// Dropping is safe: a later update supersedes it, and the web client
+	// throttles with a trailing send, so its final position still arrives.
 	r.cursors[id] = cursor
+	now := r.now()
+	if now.Sub(r.cursorSentAt[id]) < cursorMinInterval {
+		return
+	}
+	r.cursorSentAt[id] = now
 	if env, err := protocol.NewCursorEnvelope(r.documentID, id, cursor); err == nil {
 		r.broadcastEnvelope(from, env, false)
 	}

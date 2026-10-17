@@ -1,8 +1,11 @@
 package sync
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"sync-engine/internal/protocol"
 )
@@ -158,5 +161,104 @@ func TestDecodeCursorUpdate_RejectsHalfRootIds(t *testing.T) {
 	}
 	if _, err := protocol.DecodeCursorUpdate(protocol.Envelope{Type: protocol.TypeCursorUpdate, Payload: []byte(`"nope"`)}); err == nil {
 		t.Error("a non-object payload was accepted")
+	}
+}
+
+// fakeClock is a settable clock for the throttle tests.
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) now() time.Time          { return c.t }
+func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
+
+func cursorAt(counter uint64) protocol.CursorUpdatePayload {
+	return protocol.CursorUpdatePayload{AfterElementIDClient: 1, AfterElementIDCounter: counter}
+}
+
+func TestRoomCursor_ThrottlesPerClient(t *testing.T) {
+	room := newTestRoom(t, newFakePersister(), "doc-1")
+	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	room.now = clock.now
+	a, b, watcher := newFakeRoomClient("a"), newFakeRoomClient("b"), newFakeRoomClient("watcher")
+	room.Join(a)
+	room.Join(b)
+	room.Join(watcher)
+
+	for i := uint64(1); i <= 10; i++ { // ten updates inside one interval
+		room.HandleCursorUpdate(a, cursorAt(i))
+		clock.advance(time.Millisecond)
+	}
+	if got := len(cursorsOf(watcher)); got != 1 {
+		t.Errorf("watcher got %d cursor updates from a burst of 10, want 1", got)
+	}
+
+	// The throttle is per client: b is not held back by a's burst.
+	room.HandleCursorUpdate(b, cursorAt(1))
+	if got := len(cursorsOf(watcher)); got != 2 {
+		t.Errorf("after b's first update watcher has %d cursor updates, want 2", got)
+	}
+
+	// Once the interval has passed, a is relayed again.
+	clock.advance(cursorMinInterval)
+	room.HandleCursorUpdate(a, cursorAt(99))
+	if got := len(cursorsOf(watcher)); got != 3 {
+		t.Errorf("after the interval watcher has %d cursor updates, want 3", got)
+	}
+}
+
+func TestRoomCursor_ADroppedUpdateIsStillRememberedForNewcomers(t *testing.T) {
+	room := newTestRoom(t, newFakePersister(), "doc-1")
+	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	room.now = clock.now
+	a := newFakeRoomClient("a")
+	room.Join(a)
+
+	room.HandleCursorUpdate(a, cursorAt(1))
+	room.HandleCursorUpdate(a, cursorAt(2)) // inside the interval: not relayed
+
+	late := newFakeRoomClient("late")
+	room.Join(late)
+	got := cursorsOf(late)
+	if len(got) != 1 {
+		t.Fatalf("latecomer got %d cursors, want 1", len(got))
+	}
+	var p protocol.CursorUpdatePayload
+	_ = json.Unmarshal(got[0].Payload, &p)
+	if p.AfterElementIDCounter != 2 {
+		t.Errorf("latecomer was shown counter %d, want the newest (2)", p.AfterElementIDCounter)
+	}
+}
+
+// Invariant 9: presence and cursors never reach the operation log or the document.
+func TestRoomPresence_NeverTouchesTheOperationLogOrDocument(t *testing.T) {
+	persister := newFakePersister()
+	snaps := newFakeSnapshotStore()
+	room, err := NewDocumentRoom(context.Background(), "doc-1", persister, WithSnapshots(snaps, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := room.document.Snapshot()
+
+	a, b := newFakeRoomClient("a"), newFakeRoomClient("b")
+	for i := 0; i < 20; i++ {
+		room.Join(a)
+		room.Join(b)
+		room.HandleCursorUpdate(a, cursorAt(uint64(i+1)))
+		room.HandleCursorUpdate(b, protocol.CursorUpdatePayload{})
+		room.Leave(a)
+		room.Leave(b)
+	}
+	room.snapWG.Wait()
+
+	if n := len(persister.opsByDoc["doc-1"]); n != 0 {
+		t.Errorf("%d operations were written to the log by presence traffic", n)
+	}
+	if after, _ := room.document.Snapshot(); !bytes.Equal(before, after) {
+		t.Error("presence traffic changed the document")
+	}
+	if got, _ := snaps.LoadSnapshots(context.Background(), "doc-1"); len(got) != 0 {
+		t.Errorf("presence traffic triggered %d snapshots", len(got))
+	}
+	if room.lastSeq != 0 || room.opsSinceSnap != 0 {
+		t.Errorf("room sequence bookkeeping moved (lastSeq %d, opsSinceSnap %d)", room.lastSeq, room.opsSinceSnap)
 	}
 }

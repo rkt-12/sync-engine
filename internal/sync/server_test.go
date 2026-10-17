@@ -408,3 +408,51 @@ func TestEndToEnd_RoomRecoversFromRealSnapshotAndTail(t *testing.T) {
 		t.Errorf("recovered text = %q", got)
 	}
 }
+
+func TestEndToEnd_CursorAndPresenceOverWebSocketNeverReachTheLog(t *testing.T) {
+	srv, pool := testServer(t)
+	docID := e2eDocumentID(t)
+	createDoc(t, store.NewDocumentStore(pool), docID)
+	httpSrv := httptest.NewServer(http.HandlerFunc(srv.ServeWS))
+	defer httpSrv.Close()
+
+	alice := dialTestServer(t, httpSrv.URL, docID, "alice")
+	alice.receiveType(protocol.TypeInitialSync)
+	bob := dialTestServer(t, httpSrv.URL, docID, "bob")
+	bob.receiveType(protocol.TypeInitialSync)
+
+	if env := alice.receiveType(protocol.TypePresenceUpdate); env.ClientID != "bob" {
+		t.Errorf("alice was told %q joined, want bob", env.ClientID)
+	}
+
+	// Alice reports a cursor but writes someone else's id in the envelope.
+	forged, err := protocol.NewCursorEnvelope(docID, "mallory", protocol.CursorUpdatePayload{AfterElementIDClient: 5, AfterElementIDCounter: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice.send(forged)
+
+	got := bob.receiveType(protocol.TypeCursorUpdate)
+	if got.ClientID != "alice" {
+		t.Errorf("cursor attributed to %q, want alice (the connection), not the forged id", got.ClientID)
+	}
+
+	var rows int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM operations WHERE document_id = $1`, docID).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Errorf("%d operations in the log after presence traffic, want 0 (Invariant 9)", rows)
+	}
+
+	alice.conn.Close()
+	if env := bob.receiveType(protocol.TypePresenceUpdate); env.ClientID != "alice" {
+		t.Errorf("bob was told %q ..., want alice leaving", env.ClientID)
+	} else {
+		var p protocol.PresenceUpdatePayload
+		_ = json.Unmarshal(env.Payload, &p)
+		if p.Status != protocol.PresenceLeft {
+			t.Errorf("status = %q, want left", p.Status)
+		}
+	}
+}
