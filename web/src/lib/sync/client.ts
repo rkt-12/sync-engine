@@ -2,9 +2,12 @@ import { Document, ElementID, InsertOperation, DeleteOperation, LogicalClock, Op
 import { Envelope } from "@/lib/protocol/message";
 import {
   buildJoinDocument,
+  buildCursorUpdate,
   buildOperation,
   buildSyncRequest,
   decodeAcknowledgement,
+  decodeCursorUpdate,
+  decodePresenceUpdate,
   decodeInitialSync,
   decodeOperationBatchEnvelope,
   decodeOperationEnvelope,
@@ -32,6 +35,12 @@ import { getOrCreateClientId, loadClockHighWater, saveClockHighWater } from "./i
 
 export type ConnectionStatus = ConnectionState;
 
+/** Another client in the document. cursorOffset is where its cursor sits in the text now, or null if unknown. */
+export interface PeerSnapshot {
+  clientId: string;
+  cursorOffset: number | null;
+}
+
 export interface SyncClientSnapshot {
   text: string;
   connectionStatus: ConnectionStatus;
@@ -41,10 +50,13 @@ export interface SyncClientSnapshot {
   lastAcknowledgedServerSequence: number;
   operationCount: number;
   reconnectAttempts: number;
+  peers: PeerSnapshot[];
 }
 
 export type Listener = (snapshot: SyncClientSnapshot) => void;
 
+// At least the server's 50 ms relay interval, so the trailing update is never the one it drops.
+const CURSOR_SEND_INTERVAL_MS = 80;
 const RECONNECT_BASE_DELAY_MS = 500;
 const RECONNECT_MAX_DELAY_MS = 10_000;
 
@@ -64,6 +76,12 @@ export class SyncClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private lastAckedServerSequence = 0;
+  // Ephemeral presence (Invariant 9): never stored, cleared when the socket drops.
+  private readonly peers = new Map<string, ElementID | null | undefined>(); // clientId -> cursor anchor
+  private localCursor: ElementID | null | undefined; // undefined = never set
+  private lastSentCursorKey: string | null = null;
+  private lastCursorSentAt = 0;
+  private cursorTimer: ReturnType<typeof setTimeout> | null = null;
   private hasSynced = false; // replica already holds server state, so a reconnect can catch up incrementally
   private syncBuffer: Operation[] = []; // live operations received while catching up
   private readonly store: PendingStore | null;
@@ -154,6 +172,39 @@ export class SyncClient {
     return visible[offset] ?? null;
   }
 
+  /**
+   * Reports where the local cursor is, as a text offset. It is anchored to
+   * the character before it (a CRDT element, never the number, so it keeps
+   * its place as others edit) and sent to peers with a leading and a
+   * trailing throttle: the first change goes out at once, a burst
+   * collapses to one update, and the final position always follows.
+   */
+  setCursor(offset: number): void {
+    this.localCursor = this.elementIdBeforeOffset(offset);
+    this.flushCursor();
+  }
+
+  private flushCursor(): void {
+    if (this.localCursor === undefined) return;
+    const key = this.localCursor === null ? "root" : `${this.localCursor.clientId}:${this.localCursor.counter}`;
+    if (key === this.lastSentCursorKey) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.status === "connecting" || this.status === "syncing") return;
+
+    const wait = this.lastCursorSentAt + CURSOR_SEND_INTERVAL_MS - Date.now();
+    if (wait > 0) {
+      if (!this.cursorTimer) {
+        this.cursorTimer = setTimeout(() => {
+          this.cursorTimer = null;
+          this.flushCursor();
+        }, wait);
+      }
+      return;
+    }
+    this.lastSentCursorKey = key;
+    this.lastCursorSentAt = Date.now();
+    this.ws.send(JSON.stringify(buildCursorUpdate(this.documentId, this.sessionClientId, this.localCursor)));
+  }
+
   private nextCounter(): number {
     const counter = this.clock.next();
     saveClockHighWater(this.documentId, counter);
@@ -170,6 +221,10 @@ export class SyncClient {
       lastAcknowledgedServerSequence: this.lastAckedServerSequence,
       operationCount: this.document.visibleSequence().length,
       reconnectAttempts: this.reconnectAttempts,
+      peers: [...this.peers].map(([clientId, anchor]) => ({
+        clientId,
+        cursorOffset: anchor === undefined ? null : this.document.visibleOffsetAfter(anchor),
+      })),
     };
   }
 
@@ -207,6 +262,12 @@ export class SyncClient {
     ws.addEventListener("close", () => {
       this.ws = null;
       this.syncBuffer = []; // the next catch-up re-delivers anything held back
+      this.peers.clear(); // the server re-announces everyone when we rejoin
+      this.lastSentCursorKey = null; // and forgets our cursor, so send it again then
+      if (this.cursorTimer) {
+        clearTimeout(this.cursorTimer);
+        this.cursorTimer = null;
+      }
       if (!this.closedByUser) {
         this.dispatch("SOCKET_CLOSE");
         this.scheduleReconnect();
@@ -287,6 +348,26 @@ export class SyncClient {
         break;
       }
 
+      case "presence_update": {
+        const status = decodePresenceUpdate(env);
+        if (env.clientId === undefined || env.clientId === this.sessionClientId || status === undefined) break;
+        if (status === "joined") {
+          if (!this.peers.has(env.clientId)) this.peers.set(env.clientId, undefined);
+        } else {
+          this.peers.delete(env.clientId);
+        }
+        this.emit();
+        break;
+      }
+
+      case "cursor_update": {
+        const anchor = decodeCursorUpdate(env);
+        if (env.clientId === undefined || env.clientId === this.sessionClientId || anchor === undefined) break;
+        this.peers.set(env.clientId, anchor);
+        this.emit();
+        break;
+      }
+
       case "error": {
         // A dedicated error listener could be added if the UI needs to
         // react beyond visibility in the console.
@@ -343,6 +424,7 @@ export class SyncClient {
       this.applyRestoredPending();
       this.dispatch(this.pending.size > 0 ? "SYNC_COMPLETE" : "SYNC_COMPLETE_EMPTY");
       this.flushPending();
+      this.flushCursor();
     });
   }
 

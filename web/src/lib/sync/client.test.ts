@@ -327,3 +327,121 @@ describe("SyncClient incremental reconnect", () => {
     expect(ws2.sentOperations()).toHaveLength(1);
   });
 });
+
+describe("SyncClient presence and cursors", () => {
+  beforeEach(() => {
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const peersOf = (client: SyncClient) => {
+    let peers: { clientId: string; cursorOffset: number | null }[] = [];
+    client.subscribe((s) => (peers = s.peers))();
+    return peers;
+  };
+  const presence = (clientId: string, status: string) => ({
+    type: "presence_update", protocolVersion: 1, documentId: DOC, clientId, payload: { status },
+  });
+  const cursor = (clientId: string, client: number, counter: number) => ({
+    type: "cursor_update", protocolVersion: 1, documentId: DOC, clientId,
+    payload: { afterElementIdClient: client, afterElementIdCounter: counter },
+  });
+  const sentCursors = (ws: FakeWebSocket) =>
+    ws.sent.filter((e) => e.type === "cursor_update").map((e) => e.payload as { afterElementIdClient: number; afterElementIdCounter: number });
+
+  function liveClient() {
+    const { client, ws } = connectedClient();
+    ws.receive(envelope("initial_sync", { operations: [remoteInsert(7, 1, "a"), remoteInsert(7, 2, "b")], serverSequence: 2 }));
+    return { client, ws };
+  }
+
+  it("tracks who is here and where their cursor is", () => {
+    const { client, ws } = liveClient(); // text: "ba"? root siblings 7:2 before 7:1
+    ws.receive(presence("42", "joined"));
+    expect(peersOf(client)).toEqual([{ clientId: "42", cursorOffset: null }]);
+
+    ws.receive(cursor("42", 7, 2)); // after the first character in document order
+    expect(peersOf(client)).toEqual([{ clientId: "42", cursorOffset: 1 }]);
+    ws.receive(cursor("42", 0, 0)); // the start of the document
+    expect(peersOf(client)).toEqual([{ clientId: "42", cursorOffset: 0 }]);
+
+    ws.receive(presence("42", "left"));
+    expect(peersOf(client)).toEqual([]);
+  });
+
+  it("keeps a peer's cursor in place when the character it sits after is deleted", () => {
+    const { client, ws } = liveClient();
+    ws.receive(cursor("42", 7, 1)); // after the last character (offset 2)
+    expect(peersOf(client)[0].cursorOffset).toBe(2);
+
+    const del = { kind: "delete", operationId: { clientId: 9, counter: 5 }, documentId: DOC, clientId: 9, logicalClock: 5, targetElementId: { clientId: 7, counter: 1 } };
+    ws.receive(envelope("operation", del));
+    expect(peersOf(client)[0].cursorOffset).toBe(1); // text shrank; the cursor stays at the end of what is left
+  });
+
+  it("shows an unknown anchor as no position until that character arrives", () => {
+    const { client, ws } = liveClient();
+    ws.receive(cursor("42", 99, 1));
+    expect(peersOf(client)[0].cursorOffset).toBeNull();
+    ws.receive(envelope("operation", remoteInsert(99, 1, "z")));
+    expect(peersOf(client)[0].cursorOffset).not.toBeNull();
+  });
+
+  it("ignores malformed or self-addressed presence and never throws", () => {
+    const { client, ws } = liveClient();
+    ws.receive({ type: "cursor_update", protocolVersion: 1, documentId: DOC, clientId: "42", payload: { afterElementIdClient: "x" } });
+    ws.receive({ type: "cursor_update", protocolVersion: 1, documentId: DOC, clientId: "42", payload: { afterElementIdClient: 0, afterElementIdCounter: 5 } });
+    ws.receive({ type: "presence_update", protocolVersion: 1, documentId: DOC, clientId: "42", payload: { status: "dancing" } });
+    ws.receive({ type: "presence_update", protocolVersion: 1, documentId: DOC, payload: { status: "joined" } });
+    expect(peersOf(client)).toEqual([]);
+  });
+
+  it("forgets everyone when the socket drops", () => {
+    const { client, ws } = liveClient();
+    ws.receive(presence("42", "joined"));
+    ws.drop();
+    expect(peersOf(client)).toEqual([]);
+  });
+
+  it("sends the first cursor change at once, collapses a burst, and still sends the last position", () => {
+    const { client, ws } = liveClient();
+    client.setCursor(0);
+    expect(sentCursors(ws)).toHaveLength(1);
+
+    client.setCursor(1);
+    client.setCursor(2); // inside the interval: held
+    expect(sentCursors(ws)).toHaveLength(1);
+
+    vi.advanceTimersByTime(100); // the trailing send carries the final position
+    const sent = sentCursors(ws);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toEqual({ afterElementIdClient: 7, afterElementIdCounter: 1 }); // after the 2nd visible character
+
+    client.setCursor(2); // unchanged anchor: nothing to say
+    vi.advanceTimersByTime(200);
+    expect(sentCursors(ws)).toHaveLength(2);
+  });
+
+  it("sends the cursor once synced, and again after a reconnect", () => {
+    const client = new SyncClient(DOC, "ws://test/ws", null);
+    client.setCursor(0); // before any connection
+    client.connect();
+    const ws = FakeWebSocket.instances.at(-1)!;
+    ws.open();
+    expect(sentCursors(ws)).toHaveLength(0); // still syncing
+    ws.receive(envelope("initial_sync", { operations: [], serverSequence: 0 }));
+    expect(sentCursors(ws)).toHaveLength(1);
+
+    ws.drop();
+    vi.runOnlyPendingTimers();
+    const ws2 = FakeWebSocket.instances.at(-1)!;
+    ws2.open();
+    ws2.receive(envelope("sync_response", { operations: [], serverSequence: 0, hasMore: false }));
+    expect(sentCursors(ws2)).toHaveLength(1); // the server forgot it, so it is resent
+  });
+});

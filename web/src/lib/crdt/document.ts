@@ -129,6 +129,30 @@ export class Document {
     return out;
   }
 
+  /**
+   * Returns how many visible characters come at or before the element, in
+   * document order: the text offset of a cursor "after" that element. The
+   * root (null) is offset 0. A deleted element still has a place in the
+   * tree, so a cursor anchored to it resolves to where the text was
+   * removed. Returns null when the element is not known to this replica
+   * yet (its insert has not arrived).
+   */
+  visibleOffsetAfter(elementId: ElementID | null): number | null {
+    if (elementId === null || isRoot(elementId)) return 0;
+    const targetKey = keyOf(elementId);
+    if (!this.elements.has(targetKey)) return null;
+
+    let count = 0;
+    let found = false;
+    // walk has no early exit, so ignore everything after the target.
+    this.walk(keyOf(RootID), (id, el) => {
+      if (found) return;
+      if (!el.deleted) count++;
+      if (keyOf(id) === targetKey) found = true;
+    });
+    return count;
+  }
+
   private walk(parentKey: string, visit: (id: ElementID, el: ElementNode) => void): void {
     const siblings = this.children.get(parentKey);
     if (!siblings) {

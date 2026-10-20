@@ -20,6 +20,7 @@ const initialSnapshot = (documentId: string): SyncClientSnapshot => ({
   lastAcknowledgedServerSequence: 0,
   operationCount: 0,
   reconnectAttempts: 0,
+  peers: [],
 });
 
 /**

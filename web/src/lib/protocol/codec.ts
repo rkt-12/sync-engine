@@ -1,8 +1,12 @@
-import { Operation } from "@/lib/crdt/operation";
+import { ElementID, Operation } from "@/lib/crdt/operation";
+import { RootID, isRoot } from "@/lib/crdt/identifier";
 import { marshalOperation, unmarshalOperation } from "@/lib/crdt/serialization";
 import {
   AcknowledgementPayload,
   CURRENT_PROTOCOL_VERSION,
+  CursorUpdatePayload,
+  PresenceStatus,
+  PresenceUpdatePayload,
   Envelope,
   InitialSyncPayload,
   JoinDocumentPayload,
@@ -113,4 +117,36 @@ export function decodeAcknowledgement(env: Envelope): AcknowledgementPayload {
     throw new Error(`decodeAcknowledgement: envelope type is "${env.type}", want "acknowledgement"`);
   }
   return env.payload as AcknowledgementPayload;
+}
+
+/** Builds a cursor_update: the cursor sits after elementId (null = start of document). */
+export function buildCursorUpdate(documentId: string, clientId: string, elementId: ElementID | null): Envelope {
+  const anchor = elementId ?? RootID;
+  const payload: CursorUpdatePayload = {
+    afterElementIdClient: anchor.clientId,
+    afterElementIdCounter: anchor.counter,
+  };
+  return { type: "cursor_update", protocolVersion: CURRENT_PROTOCOL_VERSION, documentId, clientId, payload };
+}
+
+/**
+ * Reads a cursor_update's anchor: null for the start of the document, an
+ * ElementID otherwise. Returns undefined for a malformed payload, which
+ * the caller ignores: presence is best-effort and must never throw.
+ */
+export function decodeCursorUpdate(env: Envelope): ElementID | null | undefined {
+  const p = env.payload as Partial<CursorUpdatePayload> | null | undefined;
+  const client = p?.afterElementIdClient;
+  const counter = p?.afterElementIdCounter;
+  if (!Number.isSafeInteger(client) || !Number.isSafeInteger(counter) || client! < 0 || counter! < 0) return undefined;
+  const id = { clientId: client!, counter: counter! };
+  if (isRoot(id)) return null;
+  if (id.clientId === 0 || id.counter === 0) return undefined; // half-zero is neither root nor an element
+  return id;
+}
+
+/** Reads a presence_update's status, or undefined if malformed. */
+export function decodePresenceUpdate(env: Envelope): PresenceStatus | undefined {
+  const status = (env.payload as Partial<PresenceUpdatePayload> | null | undefined)?.status;
+  return status === "joined" || status === "left" ? status : undefined;
 }
