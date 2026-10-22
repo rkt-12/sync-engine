@@ -445,3 +445,62 @@ describe("SyncClient presence and cursors", () => {
     expect(sentCursors(ws2)).toHaveLength(1); // the server forgot it, so it is resent
   });
 });
+
+describe("SyncClient local selection survives remote edits (bug 8)", () => {
+  beforeEach(() => {
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const selectionOf = (client: SyncClient) => {
+    let sel: { start: number; end: number } | null = null;
+    client.subscribe((s) => (sel = s.localSelection))();
+    return sel;
+  };
+
+  function typedClient() {
+    const { client, ws } = connectedClient();
+    ws.receive(envelope("initial_sync", { operations: [], serverSequence: 0 }));
+    for (const ch of "hello") client.insertAfter(client.elementIdBeforeOffset(Number.MAX_SAFE_INTEGER), ch);
+    return { client, ws };
+  }
+
+  it("is null until the editor reports a selection", () => {
+    const { client } = typedClient();
+    expect(selectionOf(client)).toBeNull();
+  });
+
+  it("moves right when a remote user types before the caret", () => {
+    const { client, ws } = typedClient();
+    client.setSelection(3, 3); // he|llo
+    ws.receive(envelope("operation", remoteInsert(9, 100, "X"))); // lands at the start of the text
+    expect(selectionOf(client)).toEqual({ start: 4, end: 4 }); // still between "he" and "llo"
+  });
+
+  it("stays put when a remote user types after the caret", () => {
+    const { client, ws } = typedClient();
+    client.setSelection(1, 1); // h|ello
+    const last = client.elementIdAtOffset(4)!; // the final "o"
+    const tail = { kind: "insert", operationId: { clientId: 9, counter: 100 }, documentId: DOC, clientId: 9, logicalClock: 100,
+      parentElementId: last, elementId: { clientId: 9, counter: 100 }, value: "X" };
+    ws.receive(envelope("operation", tail));
+    expect(selectionOf(client)).toEqual({ start: 1, end: 1 });
+  });
+
+  it("keeps both ends of a range", () => {
+    const { client, ws } = typedClient();
+    client.setSelection(1, 4); // h[ell]o
+    ws.receive(envelope("operation", remoteInsert(9, 100, "X")));
+    expect(selectionOf(client)).toEqual({ start: 2, end: 5 });
+  });
+
+  it("settles where the text was when a remote user deletes the character it followed", () => {
+    const { client, ws } = typedClient();
+    client.setSelection(2, 2); // he|llo, anchored after the second "l"'s predecessor "e"
+    const eId = client.elementIdAtOffset(1)!;
+    const del = { kind: "delete", operationId: { clientId: 9, counter: 200 }, documentId: DOC, clientId: 9, logicalClock: 200, targetElementId: eId };
+    ws.receive(envelope("operation", del));
+    expect(selectionOf(client)).toEqual({ start: 1, end: 1 }); // h|llo
+  });
+});

@@ -9,6 +9,8 @@ export interface UseSyncedDocumentResult extends SyncClientSnapshot {
   insertAt: (offset: number, value: string) => void;
   /** Delete the character at a visible-text offset (0-based). */
   deleteAt: (offset: number) => void;
+  /** Report the editor's selection (start == end for a caret), for peers and for keeping the caret in place. */
+  setSelection: (start: number, end: number) => void;
 }
 
 const initialSnapshot = (documentId: string): SyncClientSnapshot => ({
@@ -21,6 +23,7 @@ const initialSnapshot = (documentId: string): SyncClientSnapshot => ({
   operationCount: 0,
   reconnectAttempts: 0,
   peers: [],
+  localSelection: null,
 });
 
 /**
@@ -59,5 +62,9 @@ export function useSyncedDocument(documentId: string): UseSyncedDocumentResult {
     if (targetId) client.deleteElement(targetId);
   }, []);
 
-  return { ...snapshot, insertAt, deleteAt };
+  const setSelection = useCallback((start: number, end: number) => {
+    clientRef.current?.setSelection(start, end);
+  }, []);
+
+  return { ...snapshot, insertAt, deleteAt, setSelection };
 }

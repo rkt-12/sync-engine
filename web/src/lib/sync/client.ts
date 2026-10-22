@@ -41,6 +41,12 @@ export interface PeerSnapshot {
   cursorOffset: number | null;
 }
 
+/** The local selection as text offsets (start == end for a plain caret). */
+export interface LocalSelection {
+  start: number;
+  end: number;
+}
+
 export interface SyncClientSnapshot {
   text: string;
   connectionStatus: ConnectionStatus;
@@ -51,6 +57,8 @@ export interface SyncClientSnapshot {
   operationCount: number;
   reconnectAttempts: number;
   peers: PeerSnapshot[];
+  /** Where the local caret or selection is now, kept correct across remote edits; null until reported. */
+  localSelection: LocalSelection | null;
 }
 
 export type Listener = (snapshot: SyncClientSnapshot) => void;
@@ -79,6 +87,7 @@ export class SyncClient {
   // Ephemeral presence (Invariant 9): never stored, cleared when the socket drops.
   private readonly peers = new Map<string, ElementID | null | undefined>(); // clientId -> cursor anchor
   private localCursor: ElementID | null | undefined; // undefined = never set
+  private localSelectionEnd: ElementID | null | undefined;
   private lastSentCursorKey: string | null = null;
   private lastCursorSentAt = 0;
   private cursorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -181,7 +190,28 @@ export class SyncClient {
    */
   setCursor(offset: number): void {
     this.localCursor = this.elementIdBeforeOffset(offset);
+    this.localSelectionEnd = undefined; // a plain caret has no separate end
     this.flushCursor();
+  }
+
+  /**
+   * Reports the local selection (start == end for a caret). Both ends are
+   * anchored to CRDT elements rather than stored as numbers, so after a
+   * remote edit the snapshot's localSelection still points at the same
+   * place in the text. This is what keeps the editor caret from jumping
+   * when someone else types. Peers are sent the start of the selection.
+   */
+  setSelection(start: number, end: number): void {
+    this.setCursor(start); // clears any earlier end, so set the end afterwards
+    this.localSelectionEnd = this.elementIdBeforeOffset(end);
+  }
+
+  private resolveLocalSelection(): LocalSelection | null {
+    if (this.localCursor === undefined) return null;
+    const start = this.document.visibleOffsetAfter(this.localCursor);
+    const endAnchor = this.localSelectionEnd === undefined ? this.localCursor : this.localSelectionEnd;
+    const end = this.document.visibleOffsetAfter(endAnchor);
+    return start === null || end === null ? null : { start: Math.min(start, end), end: Math.max(start, end) };
   }
 
   private flushCursor(): void {
@@ -221,6 +251,7 @@ export class SyncClient {
       lastAcknowledgedServerSequence: this.lastAckedServerSequence,
       operationCount: this.document.visibleSequence().length,
       reconnectAttempts: this.reconnectAttempts,
+      localSelection: this.resolveLocalSelection(),
       peers: [...this.peers].map(([clientId, anchor]) => ({
         clientId,
         cursorOffset: anchor === undefined ? null : this.document.visibleOffsetAfter(anchor),
