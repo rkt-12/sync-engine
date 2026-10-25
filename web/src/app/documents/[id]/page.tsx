@@ -1,11 +1,12 @@
 "use client";
 
-import { use, useEffect, useLayoutEffect, useRef } from "react";
+import { use, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import styles from "./page.module.css";
 import { useSyncedDocument } from "@/hooks/useSyncedDocument";
 import { diffText } from "@/lib/editor/diff";
 import { planCaretRestore } from "@/lib/editor/caret";
+import { peerColor, peerLabel, splitAtCursors } from "@/lib/editor/presence";
 import { recordDocumentOpened } from "@/lib/documents/recent";
 
 const STATUS_LABEL: Record<string, string> = {
@@ -24,6 +25,7 @@ export default function DocumentEditorPage({ params }: { params: Promise<{ id: s
 
   const sync = useSyncedDocument(documentId);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
 
   // The text the user's own last keystroke produced. An update that equals it
   // is local, and the browser has already placed the caret correctly.
@@ -76,15 +78,48 @@ export default function DocumentEditorPage({ params }: { params: Promise<{ id: s
         <StatusBadge status={sync.connectionStatus} />
       </header>
 
-      <textarea
-        ref={textareaRef}
-        className={styles.editor}
-        value={sync.text}
-        onChange={handleChange}
-        onSelect={(e) => reportSelection(e.currentTarget)}
-        spellCheck={false}
-        placeholder="Start typing — open this document in another tab to see it sync live."
-      />
+      <section className={styles.presence} aria-label="People in this document">
+        <PresenceChip clientId={sync.clientId} label="You" />
+        {sync.peers.map((peer) => (
+          <PresenceChip
+            key={peer.clientId}
+            clientId={peer.clientId}
+            label={peerLabel(peer.clientId)}
+            detail={peer.cursorOffset === null ? undefined : `at ${peer.cursorOffset}`}
+          />
+        ))}
+        {sync.peers.length === 0 && <span className={styles.presenceHint}>No one else is here.</span>}
+      </section>
+
+      <div className={styles.editorWrap}>
+        <textarea
+          ref={textareaRef}
+          className={styles.editor}
+          value={sync.text}
+          onChange={handleChange}
+          onSelect={(e) => reportSelection(e.currentTarget)}
+          onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+          spellCheck={false}
+          placeholder="Start typing — open this document in another tab to see it sync live."
+        />
+        {/* Carets of other people, drawn over the text. It mirrors the textarea's
+            font and wrapping, so a caret lands at its character. */}
+        <div className={styles.caretLayer} aria-hidden="true">
+          <div style={{ transform: `translateY(${-scrollTop}px)` }}>
+            {splitAtCursors(sync.text, sync.peers).map((seg, i) =>
+              seg.kind === "text" ? (
+                <span key={i}>{seg.text}</span>
+              ) : (
+                <span key={i} className={styles.caret} style={{ borderLeftColor: peerColor(seg.clientId) }}>
+                  <span className={styles.caretFlag} style={{ background: peerColor(seg.clientId) }}>
+                    {peerLabel(seg.clientId)}
+                  </span>
+                </span>
+              ),
+            )}
+          </div>
+        </div>
+      </div>
 
       <section className={styles.debugPanel}>
         <DebugStat label="Client ID" value={sync.clientId} mono />
@@ -94,6 +129,16 @@ export default function DocumentEditorPage({ params }: { params: Promise<{ id: s
         <DebugStat label="Reconnect attempts" value={String(sync.reconnectAttempts)} />
       </section>
     </main>
+  );
+}
+
+function PresenceChip({ clientId, label, detail }: { clientId: string; label: string; detail?: string }) {
+  return (
+    <span className={styles.presenceChip}>
+      <span className={styles.presenceDot} style={{ background: peerColor(clientId) }} />
+      {label}
+      {detail && <span className={styles.presenceDetail}>{detail}</span>}
+    </span>
   );
 }
 

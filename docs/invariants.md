@@ -58,6 +58,12 @@ Presence messages (cursor position, online status, selection range)
 never affect durable document state and are never mixed into the
 operation log.
 
+Enforced by `TestRoomPresence_NeverTouchesTheOperationLogOrDocument`
+(20 rounds of join, cursor and leave: no operations, no snapshots, the
+document byte-identical) and, over a real WebSocket against Postgres, by
+`TestEndToEnd_CursorAndPresenceOverWebSocketNeverReachTheLog`. Presence
+and cursors live only in `DocumentRoom` memory and the clients' memory.
+
 **INVARIANT 10 — Safe offline merge**
 Disconnected clients can submit valid offline operations after
 reconnection without overwriting concurrent changes made by other

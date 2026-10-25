@@ -89,6 +89,14 @@ table, newest 3 kept per document), and `sync.WithSnapshots` on the room
 outside the room lock). See "Snapshots" in
 `docs/synchronization-protocol.md`.
 
+**Presence**
+The room is the only source of presence: it announces joins and leaves
+from connection events, remembers each client's last cursor in memory,
+and relays cursor updates throttled and stamped with the connection's own
+id. Nothing about presence is persisted (Invariant 9). Clients anchor
+cursors to CRDT elements, so they follow the text as it is edited; see
+`docs/websocket-protocol.md`.
+
 **History and REST API**
 `internal/history` reads a document's past: `StateAt` rebuilds the state
 at any log sequence (nearest snapshot, then replay) and `PlanRevert`

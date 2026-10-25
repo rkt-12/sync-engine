@@ -107,6 +107,37 @@ correctness property. `CursorUpdatePayload` positions a cursor relative
 to a CRDT element identifier, never a numeric index, for the same
 reason operations themselves never use one.
 
+**Presence is server-authoritative.** The server derives it from
+connection events and tells clients; a client cannot assert it.
+
+- On join, the newcomer receives one `presence_update{joined}` per client
+  already in the room, plus a `cursor_update` for each peer whose cursor
+  is known; every other client receives `presence_update{joined}` for the
+  newcomer.
+- On leave, the others receive `presence_update{left}` once. A connection
+  that replaces an older one for the same `clientId` is not announced as
+  a leave, so a reconnect does not flicker.
+- In every relayed message, the envelope's `clientId` is the
+  *connection's* id. Whatever id the sender wrote is discarded.
+- A `presence_update` sent by a client is ignored.
+
+**Cursors.** A client sends `cursor_update` with the element its cursor
+sits after (`{0,0}` = start of document). The server validates it (an id
+is the root or has both parts non-zero), remembers the latest per client
+in room memory only, and relays it to the others. A cursor from a
+replaced connection is ignored. The server relays at most one update per
+client per 50 ms and drops the rest; the latest position is still
+remembered for newcomers. The web client sends the first change at once,
+collapses a burst, and always follows with the final position (80 ms
+spacing), then resends after a reconnect, since the server forgets it.
+
+A receiver resolves a cursor to a text offset with the element's place in
+the tree, so it stays correct while others edit, and a deleted anchor
+resolves to where the text was. An anchor the receiver has not received
+yet shows no position until it arrives.
+
+Selection ranges are not broadcast: peers see the start of the selection.
+
 ### `error`
 
 Sent by the server when a received envelope fails validation, targets
