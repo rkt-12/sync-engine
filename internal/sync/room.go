@@ -577,3 +577,11 @@ func (r *DocumentRoom) Revert(ctx context.Context, toSequence int64) (RevertResu
 	}
 	return RevertResult{Appended: len(plan), LatestSequence: r.lastSeq}, nil
 }
+
+// StateSnapshot returns the serialized state of the room's in-memory
+// document, for comparing replicas byte for byte (used by the simulator).
+func (r *DocumentRoom) StateSnapshot() ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.document.Snapshot()
+}

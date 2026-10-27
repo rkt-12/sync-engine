@@ -1,0 +1,74 @@
+package simulation
+
+import (
+	"reflect"
+	"testing"
+)
+
+func baseWorld(seed int64) WorldConfig {
+	return WorldConfig{
+		Seed:              seed,
+		NumClients:        6,
+		NumOperations:     300,
+		DocumentID:        "world-doc",
+		Alphabet:          "abcdefghij",
+		DeleteProbability: 0.25,
+		TypingProbability: 0.5,
+	}
+}
+
+func mustPass(t *testing.T, cfg WorldConfig) WorldResult {
+	t.Helper()
+	res := RunWorld(cfg)
+	if !res.Converged || len(res.Violations) != 0 {
+		t.Fatalf("seed %d: converged=%v, violations:\n  %v\nconfig: %+v\nstats: %+v",
+			cfg.Seed, res.Converged, res.Violations, cfg, res.Stats)
+	}
+	return res
+}
+
+func TestWorld_ClientsAndServerConverge(t *testing.T) {
+	for seed := int64(0); seed < 200; seed++ {
+		res := mustPass(t, baseWorld(seed))
+		if res.Stats.LogLength != 300 {
+			t.Fatalf("seed %d: log holds %d operations, want 300 (one per edit)", seed, res.Stats.LogLength)
+		}
+	}
+}
+
+func TestWorld_IsDeterministicForTheSameSeed(t *testing.T) {
+	a, b := RunWorld(baseWorld(42)), RunWorld(baseWorld(42))
+	if a.Text != b.Text || !reflect.DeepEqual(a.Stats, b.Stats) {
+		t.Fatalf("two runs of the same seed differ:\n%+v\n%+v", a.Stats, b.Stats)
+	}
+	if other := RunWorld(baseWorld(43)); other.Text == a.Text {
+		t.Error("different seeds produced the same document")
+	}
+}
+
+func TestWorld_ProducesARealDocument(t *testing.T) {
+	res := mustPass(t, baseWorld(7))
+	if len(res.Text) == 0 {
+		t.Error("expected a non-empty document")
+	}
+}
+
+// Many clients, few operations each: nearly every edit is concurrent with
+// someone else's, the hardest case for ordering.
+func TestWorld_ManyClientsFewOperationsHighContention(t *testing.T) {
+	for seed := int64(0); seed < 100; seed++ {
+		cfg := baseWorld(seed)
+		cfg.NumClients = 20
+		cfg.NumOperations = 120
+		cfg.DeleteProbability = 0.4
+		mustPass(t, cfg)
+	}
+}
+
+func TestWorld_SnapshottingServerStillConverges(t *testing.T) {
+	for seed := int64(0); seed < 50; seed++ {
+		cfg := baseWorld(seed)
+		cfg.SnapshotEvery = 25
+		mustPass(t, cfg)
+	}
+}
