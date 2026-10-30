@@ -72,3 +72,66 @@ func TestWorld_SnapshottingServerStillConverges(t *testing.T) {
 		mustPass(t, cfg)
 	}
 }
+
+func faulty(seed int64) WorldConfig {
+	cfg := baseWorld(seed)
+	cfg.NumOperations = 400
+	cfg.DisconnectProbability = 0.03
+	cfg.ReconnectProbability = 0.06
+	return cfg
+}
+
+func sum(results []WorldResult, f func(WorldStats) int) int {
+	total := 0
+	for _, r := range results {
+		total += f(r.Stats)
+	}
+	return total
+}
+
+func TestWorld_OfflineEditsAndReconnectsConverge(t *testing.T) {
+	var results []WorldResult
+	for seed := int64(0); seed < 200; seed++ {
+		results = append(results, mustPass(t, faulty(seed)))
+	}
+	if sum(results, func(s WorldStats) int { return s.Disconnects }) < 500 || sum(results, func(s WorldStats) int { return s.Reconnects }) < 400 {
+		t.Fatalf("the scenario barely exercised faults: %d disconnects, %d reconnects",
+			sum(results, func(s WorldStats) int { return s.Disconnects }), sum(results, func(s WorldStats) int { return s.Reconnects }))
+	}
+}
+
+func TestWorld_PartitionsAndHealingConverge(t *testing.T) {
+	var results []WorldResult
+	for seed := int64(0); seed < 200; seed++ {
+		cfg := baseWorld(seed)
+		cfg.NumClients = 10
+		cfg.NumOperations = 500
+		cfg.PartitionProbability = 0.01
+		cfg.HealProbability = 0.02
+		results = append(results, mustPass(t, cfg))
+	}
+	if sum(results, func(s WorldStats) int { return s.Partitions }) < 300 {
+		t.Fatalf("only %d partitions across all runs", sum(results, func(s WorldStats) int { return s.Partitions }))
+	}
+}
+
+func TestWorld_ZombieConnectionsAreReplacedOnRejoin(t *testing.T) {
+	for seed := int64(0); seed < 150; seed++ {
+		cfg := faulty(seed)
+		cfg.ZombieProbability = 0.5
+		mustPass(t, cfg)
+	}
+}
+
+func TestWorld_EverythingAtOnceWithSnapshots(t *testing.T) {
+	for seed := int64(0); seed < 150; seed++ {
+		cfg := faulty(seed)
+		cfg.NumClients = 12
+		cfg.NumOperations = 600
+		cfg.PartitionProbability = 0.005
+		cfg.HealProbability = 0.02
+		cfg.ZombieProbability = 0.3
+		cfg.SnapshotEvery = 30
+		mustPass(t, cfg)
+	}
+}

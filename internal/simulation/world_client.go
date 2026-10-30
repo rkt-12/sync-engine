@@ -223,7 +223,13 @@ func (c *simClient) receive(env protocol.Envelope, report func(string)) {
 			return
 		}
 		delete(c.pending, ack.AcknowledgedMessageID)
-		c.advance(ack.ServerSequence)
+		// An ack may only move the known sequence once caught up. While
+		// syncing, an ack for our own operation can arrive before the
+		// catch-up reply; counting it would claim operations we have not
+		// received, and a drop before the reply would skip them for good.
+		if c.state != stateSyncing {
+			c.advance(ack.ServerSequence)
+		}
 	}
 	// presence_update and cursor_update carry nothing the document needs.
 }

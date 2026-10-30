@@ -34,6 +34,7 @@ type WorldConfig struct {
 	// Faults, all per scheduler step. Zero disables each.
 	DisconnectProbability float64 // a connected client's connection drops (the client keeps editing offline)
 	ReconnectProbability  float64 // an offline client reconnects
+	ZombieProbability     float64 // when a connection drops, the server does not notice (half-open socket) until the client returns
 	PartitionProbability  float64 // a group of clients is cut off at once
 	HealProbability       float64 // a partition ends: every offline client reconnects
 	RestartProbability    float64 // the server process restarts: the room is rebuilt from the log, every connection drops
@@ -60,6 +61,13 @@ type WorldResult struct {
 	Text       string // the final document text
 }
 
+// deferredSync is a join whose catch-up reply is still to be produced.
+type deferredSync struct {
+	client *simClient
+	conn   *simConn
+	msg    outMsg
+}
+
 // World is the simulated system: one server room, N clients, a scheduler.
 type World struct {
 	cfg  WorldConfig
@@ -70,6 +78,7 @@ type World struct {
 	room *sync.DocumentRoom
 
 	clients   []*simClient
+	deferred  []deferredSync                // catch-ups the server has not answered yet (see deliverToServer)
 	generated map[crdt.OperationID]struct{} // every operation any client created
 	stats     WorldStats
 	violation []string
@@ -135,12 +144,14 @@ func (w *World) step() {
 
 	c := w.clients[w.rng.Intn(len(w.clients))]
 	switch r := w.rng.Float64(); {
-	case r < 0.40:
+	case r < 0.35:
 		w.edit(c)
-	case r < 0.70:
+	case r < 0.60:
 		w.deliverToClient(c)
-	default:
+	case r < 0.85:
 		w.deliverToServer(c)
+	default:
+		w.answerDeferred()
 	}
 }
 
@@ -159,13 +170,16 @@ func (w *World) connect(c *simClient) {
 }
 
 // disconnect drops c's connection. Messages in flight in either direction
-// are lost, as on a real socket; the client keeps its replica and its
+// are lost, as on a real socket (and with ZombieProbability the server
+// keeps the dead connection registered until the client rejoins); the client keeps its replica and its
 // pending operations, and carries on editing offline.
 func (w *World) disconnect(c *simClient) {
 	if c.conn == nil {
 		return
 	}
-	w.room.Leave(c.conn)
+	if w.rng.Float64() >= w.cfg.ZombieProbability {
+		w.room.Leave(c.conn)
+	} // else the old connection lingers in the room, to be replaced when the client rejoins
 	c.conn = nil
 	c.outbox = nil
 	c.syncBuf = nil
@@ -181,6 +195,29 @@ func (w *World) deliverToClient(c *simClient) {
 	c.receive(env, w.report)
 }
 
+// answerDeferred produces the catch-up reply for one waiting join.
+func (w *World) answerDeferred() {
+	if len(w.deferred) == 0 {
+		return
+	}
+	i := w.rng.Intn(len(w.deferred))
+	d := w.deferred[i]
+	w.deferred[i] = w.deferred[len(w.deferred)-1]
+	w.deferred = w.deferred[:len(w.deferred)-1]
+	if d.client.conn != d.conn {
+		return // the connection died before the server got to it
+	}
+	var err error
+	if d.msg.withOff {
+		err = w.room.HandleSyncRequest(w.ctx, d.conn, d.msg.offset)
+	} else {
+		err = w.room.SendInitialSync(w.ctx, d.conn)
+	}
+	if err != nil {
+		w.report(fmt.Sprintf("client %d: server failed to answer join: %v", d.client.id, err))
+	}
+}
+
 func (w *World) deliverToServer(c *simClient) {
 	if c.conn == nil || len(c.outbox) == 0 {
 		return
@@ -190,16 +227,14 @@ func (w *World) deliverToServer(c *simClient) {
 
 	switch msg.kind {
 	case outJoin:
+		// The real server registers the connection and only afterwards
+		// reads the log for the catch-up (ServeWS: room.Join, then
+		// SendInitialSync), so other clients' operations can be persisted
+		// and broadcast to this connection in between. Splitting the two
+		// steps lets the scheduler interleave them, which is the situation
+		// the client's hold-back of live operations exists for.
 		w.room.Join(c.conn)
-		var err error
-		if msg.withOff {
-			err = w.room.HandleSyncRequest(w.ctx, c.conn, msg.offset)
-		} else {
-			err = w.room.SendInitialSync(w.ctx, c.conn)
-		}
-		if err != nil {
-			w.report(fmt.Sprintf("client %d: server failed to answer join: %v", c.id, err))
-		}
+		w.deferred = append(w.deferred, deferredSync{client: c, conn: c.conn, msg: msg})
 	case outSyncRequest:
 		if err := w.room.HandleSyncRequest(w.ctx, c.conn, msg.offset); err != nil {
 			w.report(fmt.Sprintf("client %d: server failed to answer sync_request: %v", c.id, err))
@@ -212,9 +247,6 @@ func (w *World) deliverToServer(c *simClient) {
 	}
 }
 
-// injectFaults is implemented per fault kind in world_faults.go.
-func (w *World) injectFaults() {}
-
 // drain stops generating edits and runs the system until it is quiet:
 // every client connected, caught up, with nothing pending or in flight.
 func (w *World) drain() {
@@ -226,6 +258,10 @@ func (w *World) drain() {
 	const maxRounds = 1_000_000
 	for round := 0; round < maxRounds; round++ {
 		progressed := false
+		if len(w.deferred) > 0 {
+			w.answerDeferred()
+			progressed = true
+		}
 		for _, i := range w.rng.Perm(len(w.clients)) {
 			c := w.clients[i]
 			if c.conn != nil && len(c.outbox) > 0 {

@@ -41,13 +41,26 @@ work if this project ever grows a peer-to-peer or multi-server mode.
    queue entry is deleted only when its acknowledgement arrives.
 
 `lastKnownServerSequence` only moves forward (an empty page reports 0).
-It advances from `initial_sync`, `sync_response` and acknowledgements.
-Acknowledgements are safe to count because the server persists and
-broadcasts under the room lock, so every operation sequenced before an
-acknowledged one is already ahead of that acknowledgement on the same
-socket. Live broadcasts carry no sequence, so the value can lag during a
-long session; that only means a reconnect re-fetches a few operations
-the replica already has.
+It advances from `initial_sync` and `sync_response`, and from
+acknowledgements **only once the client is caught up** (not while
+`syncing`).
+
+Why acks are safe when live: the server persists and broadcasts under the
+room lock, so every operation sequenced before an acknowledged one is
+already ahead of that acknowledgement on the same socket.
+
+Why not while syncing: a client sends its own operations as soon as the
+socket opens, so the ack for one can arrive *before* the catch-up reply.
+Counting it would record "known up to 50" with operations 6 to 49 never
+received, and if the socket then dropped before the reply, the next
+reconnect would ask for operations after 50 and skip 6 to 49 for good.
+The Phase 11 simulation found this (clients ended up applying operations
+whose parents they never had); the first version of this document argued
+acks were always safe, which was wrong in that one state.
+
+Live broadcasts carry no sequence, so the value can lag during a long
+session; that only means a reconnect re-fetches a few operations the
+replica already has.
 
 ### The three-way race
 

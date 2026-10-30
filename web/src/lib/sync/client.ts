@@ -357,9 +357,12 @@ export class SyncClient {
         this.pending.delete(ack.acknowledgedMessageId);
         this.persist((store) => store.remove(this.documentId, ack.acknowledgedMessageId));
         if (this.pending.size === 0 && this.status === "flushing") this.dispatch("ALL_ACKED");
-        if (ack.serverSequence > this.lastAckedServerSequence) {
-          this.lastAckedServerSequence = ack.serverSequence;
-        }
+        // An ack only moves the known sequence once caught up. While syncing,
+        // the ack for an operation sent right after joining can arrive before
+        // the catch-up reply; counting it would claim operations not yet
+        // received, and a drop before the reply would skip them for good
+        // (found by the Phase 11 simulation).
+        if (this.status !== "syncing") this.advanceServerSequence(ack.serverSequence);
         this.emit();
         break;
       }

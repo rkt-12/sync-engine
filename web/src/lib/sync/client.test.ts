@@ -504,3 +504,48 @@ describe("SyncClient local selection survives remote edits (bug 8)", () => {
     expect(selectionOf(client)).toEqual({ start: 1, end: 1 }); // h|llo
   });
 });
+
+describe("SyncClient known-sequence bookkeeping", () => {
+  beforeEach(() => {
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("does not let an ack received while syncing claim operations it has not received", () => {
+    const { client, ws } = connectedClient();
+    ws.receive(envelope("initial_sync", { operations: [], serverSequence: 5 }));
+    ws.drop();
+    vi.runOnlyPendingTimers();
+
+    const ws2 = FakeWebSocket.instances.at(-1)!;
+    ws2.open(); // syncing: the catch-up reply has not arrived
+    client.insertAfter(null, "x"); // sent at once, before the reply
+    const sent = ws2.sent.find((e) => e.type === "operation")!;
+    ws2.receive({ type: "acknowledgement", protocolVersion: 1, payload: { acknowledgedMessageId: sent.messageId, serverSequence: 50 } });
+
+    ws2.drop(); // the connection dies before the catch-up reply (operations 6..49) arrives
+    vi.runOnlyPendingTimers();
+    const ws3 = FakeWebSocket.instances.at(-1)!;
+    ws3.open();
+
+    const join = ws3.sent.find((e) => e.type === "join_document")!.payload;
+    expect(join).toEqual({ lastKnownServerSequence: 5 }); // not 50
+  });
+
+  it("still advances on acks once live", () => {
+    const { client, ws } = connectedClient();
+    ws.receive(envelope("initial_sync", { operations: [], serverSequence: 5 }));
+    client.insertAfter(null, "x");
+    const sent = ws.sent.find((e) => e.type === "operation")!;
+    ws.receive({ type: "acknowledgement", protocolVersion: 1, payload: { acknowledgedMessageId: sent.messageId, serverSequence: 6 } });
+
+    let seq = 0;
+    client.subscribe((snap) => (seq = snap.lastAcknowledgedServerSequence))();
+    expect(seq).toBe(6);
+  });
+});
