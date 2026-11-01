@@ -186,6 +186,59 @@ func (w *World) disconnect(c *simClient) {
 	c.state = stateOffline
 }
 
+// restartServer simulates the server process dying and coming back. The
+// durable log and snapshots survive (they are Postgres), and everything in
+// memory is gone: the room, its connection set, every in-flight message.
+// Every client sees its connection drop. When rooms are configured with
+// snapshots the new room recovers from the newest snapshot plus the tail of
+// the log; otherwise it replays the whole log.
+//
+// A restart lands between scheduler steps, never in the middle of a
+// handler, so it models a crash between two messages, not a torn write;
+// what a handler does when the database fails part-way is covered by the
+// room's own tests.
+func (w *World) restartServer() {
+	w.stats.Restarts++
+	w.room.WaitForSnapshots() // let a background snapshot write finish, so recovery sees what the room saved
+	for _, c := range w.clients {
+		if c.conn != nil {
+			c.conn = nil
+			c.outbox = nil
+			c.syncBuf = nil
+			c.state = stateOffline
+		}
+	}
+	w.deferred = nil
+	if w.cfg.SnapshotEvery > 0 {
+		// Snapshots are only an optimization: losing or damaging the newest
+		// one must cost speed, never correctness.
+		switch r := w.rng.Float64(); {
+		case r < 0.2:
+			w.snap.dropNewest()
+		case r < 0.3:
+			w.snap.corruptNewest()
+		}
+	}
+	w.room = w.newRoom()
+	w.checkRecovery()
+}
+
+// checkRecovery verifies Invariant 8 at the moment of a restart: the room
+// rebuilt from a snapshot plus the tail holds exactly the state a replay of
+// the whole log gives.
+func (w *World) checkRecovery() {
+	reference := crdt.NewDocument(w.cfg.DocumentID)
+	if err := reference.ApplyBatch(w.disk.all()); err != nil {
+		w.report(fmt.Sprintf("restart %d: the log cannot be replayed: %v", w.stats.Restarts, err))
+		return
+	}
+	want, _ := reference.Snapshot()
+	got, err := w.room.StateSnapshot()
+	if err != nil || !bytes.Equal(got, want) {
+		w.report(fmt.Sprintf("restart %d: the recovered room differs from a replay of the log (%d operations)", w.stats.Restarts, len(w.disk.all())))
+	}
+}
+
 func (w *World) deliverToClient(c *simClient) {
 	if c.conn == nil || len(c.conn.inbox) == 0 {
 		return

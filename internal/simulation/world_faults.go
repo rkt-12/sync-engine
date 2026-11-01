@@ -48,6 +48,10 @@ func (w *World) injectFaults() {
 		}
 	}
 
+	if cfg.RestartProbability > 0 && w.rng.Float64() < cfg.RestartProbability {
+		w.restartServer()
+	}
+
 	if cfg.HealProbability > 0 && w.rng.Float64() < cfg.HealProbability {
 		for _, c := range w.clients {
 			if c.conn == nil {

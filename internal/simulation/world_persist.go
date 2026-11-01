@@ -87,3 +87,21 @@ func (m *memSnapshots) LoadSnapshots(_ context.Context, _ string) ([]store.Snaps
 	defer m.mu.Unlock()
 	return append([]store.Snapshot(nil), m.snaps...), nil
 }
+
+// dropNewest forgets the most recent snapshot, as if its write never landed before a crash.
+func (m *memSnapshots) dropNewest() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.snaps) > 0 {
+		m.snaps = m.snaps[1:]
+	}
+}
+
+// corruptNewest damages the most recent snapshot's bytes, as a bad disk or a bug might.
+func (m *memSnapshots) corruptNewest() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.snaps) > 0 {
+		m.snaps[0].State = append([]byte("corrupt:"), m.snaps[0].State...)
+	}
+}

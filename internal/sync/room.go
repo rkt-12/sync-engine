@@ -585,3 +585,8 @@ func (r *DocumentRoom) StateSnapshot() ([]byte, error) {
 	defer r.mu.Unlock()
 	return r.document.Snapshot()
 }
+
+// WaitForSnapshots blocks until any in-flight background snapshot write
+// has finished. Tests and the simulator use it to get a deterministic
+// moment to "crash" at.
+func (r *DocumentRoom) WaitForSnapshots() { r.snapWG.Wait() }
