@@ -64,3 +64,24 @@ scenario in the distributed-system simulator (`internal/simulation`)
 and, where applicable, a named test vector in `testdata/`. A failure
 mode with no corresponding test is considered undocumented risk, not
 a verified guarantee.
+
+### Coverage today
+
+`Run` is the CRDT-only simulator; `World` is the end-to-end one (see
+`docs/simulation.md`). "Gap" means no simulator scenario covers the row.
+
+| # | Failure | Covered by |
+|---|---|---|
+| 1 | Message delay | `World`: the scheduler delivers in arbitrary interleavings |
+| 2 | Message reordering | `Run`: random causal delivery orders. `World`: queues are in order (TCP-like), so reordering arises only across reconnects |
+| 3 | Message duplication | `Run`: duplicate delivery. `World`: resends after a reconnect, lost acknowledgements, zombie connections |
+| 4 | Message loss | `World`: a drop discards everything in flight, recovered by catch-up |
+| 5 | Client disconnects mid-edit | `World`: offline-edits scenarios |
+| 6 | Client offline for extended periods | `World`: offline and partition scenarios (as long as the heal rate implies; no fixed duration is claimed) |
+| 7 | Server restart | `World`: restart scenarios, with lost and corrupt snapshots |
+| 8 | Concurrent edits at one position | `Run` high-contention scenarios, and `World` with many clients |
+| 9 | Delete before its insert | CRDT tests and the snapshot-equivalence property test; `World` may reach it incidentally but does not count it |
+| 10 | Duplicate connections from one client | `World`: zombie connections, last connection wins |
+| 11 | Stale or very old offset | `World`: reconnects from arbitrary offsets. Whether a given run crosses the 500-operation page limit (so catch-up needs several pages) has not been measured |
+| 12 | Slow consumer | **Gap** in the simulator; room unit tests only |
+| 13 | Malformed or oversized message | **Gap** in the simulator; protocol and room unit tests only |
