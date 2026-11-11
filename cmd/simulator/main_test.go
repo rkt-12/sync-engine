@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 )
@@ -62,5 +63,23 @@ func TestSimulatorCLI_IsDeterministic(t *testing.T) {
 	}
 	if strip(a) != strip(b) {
 		t.Errorf("same seed, different output:\n%s\n---\n%s", a, b)
+	}
+}
+
+func TestSimulatorCLI_WritesProfiles(t *testing.T) {
+	dir := t.TempDir()
+	cpu, mem := dir+"/cpu.pprof", dir+"/mem.pprof"
+	code, out := runCLI(t, "-clients", "4", "-ops", "2000", "-cpuprofile", cpu, "-memprofile", mem)
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	for _, path := range []string{cpu, mem} {
+		info, err := os.Stat(path)
+		if err != nil || info.Size() == 0 {
+			t.Errorf("profile %s missing or empty (err %v)", path, err)
+		}
+	}
+	if code, _ := runCLI(t, "-cpuprofile", dir+"/no/such/dir/cpu.pprof"); code != 2 {
+		t.Errorf("an unwritable profile path: exit %d, want 2", code)
 	}
 }

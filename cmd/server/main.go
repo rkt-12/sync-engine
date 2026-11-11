@@ -41,6 +41,11 @@ func run() error {
 		addr = defaultAddr
 	}
 
+	// Opt-in profiling on its own loopback listener; see pprof.go.
+	if pprofAddr := os.Getenv("PPROF_ADDR"); pprofAddr != "" {
+		defer startPprof(pprofAddr)()
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 

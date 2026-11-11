@@ -2,6 +2,7 @@ package crdt
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -10,7 +11,7 @@ type Document struct {
 	id string
 
 	elements map[ElementID]*element    // every element ever created, including tombstones
-	children map[ElementID][]ElementID // parent -> direct children, kept sorted descending by Identifier
+	children map[ElementID][]ElementID // parent -> direct children, kept sorted ASCENDING by Identifier (document order is the reverse)
 
 	appliedOps        map[OperationID]struct{} // dedup: operations already applied
 	pendingTombstones map[ElementID]struct{}   // deletes whose target hasn't been inserted yet
@@ -142,9 +143,12 @@ func (d *Document) VisibleSequence() []ElementID {
 	return out
 }
 
-// walk performs a depth-first traversal of the tree rooted at parentID, in document order
+// walk performs a depth-first traversal of the tree rooted at parentID, in document order.
+// Siblings are stored oldest first, and the RGA rule puts the newest first, so they are visited in reverse.
 func (d *Document) walk(parentID ElementID, visit func(ElementID, *element)) {
-	for _, childID := range d.children[parentID] {
+	siblings := d.children[parentID]
+	for i := len(siblings) - 1; i >= 0; i-- {
+		childID := siblings[i]
 		el := d.elements[childID]
 		visit(childID, el)
 		d.walk(childID, visit)
@@ -152,14 +156,21 @@ func (d *Document) walk(parentID ElementID, visit func(ElementID, *element)) {
 }
 
 // insertSorted inserts childID into parentID's children list, maintaining
-// descending Identifier order, per the RGA sibling-ordering rule
+// ascending Identifier order (walk reads it newest first, per the RGA
+// sibling-ordering rule).
+//
+// Ascending, not descending, because a new element almost always has the
+// highest identifier among its siblings (counters only grow), so it is
+// appended with no shifting. Descending order made that case insert at the
+// front and shift every sibling: quadratic for a parent with many children
+// (100,000 children of the root took 6.5 s to build; see docs/performance.md).
 func (d *Document) insertSorted(parentID, childID ElementID) {
 	siblings := d.children[parentID]
 
-	idx := 0
-	for idx < len(siblings) && Identifier(siblings[idx]).Greater(Identifier(childID)) {
-		idx++
-	}
+	// First sibling greater than childID, by binary search.
+	idx := sort.Search(len(siblings), func(i int) bool {
+		return Identifier(siblings[i]).Greater(Identifier(childID))
+	})
 	siblings = append(siblings, ElementID{})
 	copy(siblings[idx+1:], siblings[idx:])
 	siblings[idx] = childID

@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"runtime/pprof"
 	"time"
 
 	"sync-engine/internal/simulation"
@@ -42,6 +43,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.Float64Var(&cfg.HealProbability, "heal", 0, "per-step chance every offline client reconnects")
 	fs.Float64Var(&cfg.ZombieProbability, "zombie", 0, "chance a dropped connection stays registered on the server")
 	fs.Float64Var(&cfg.RestartProbability, "restart", 0, "per-step chance the server restarts")
+	cpuProfile := fs.String("cpuprofile", "", "write a CPU profile of the runs to this file (inspect with go tool pprof)")
+	memProfile := fs.String("memprofile", "", "write a heap profile, taken after the runs, to this file")
 	chaos := fs.Bool("chaos", false, "turn on every fault with moderate defaults (and snapshots every 1000 operations if unset)")
 
 	if err := fs.Parse(args); err != nil {
@@ -53,6 +56,34 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if *chaos {
 		applyChaos(&cfg, fs)
+	}
+
+	if *cpuProfile != "" {
+		f, err := os.Create(*cpuProfile)
+		if err != nil {
+			fmt.Fprintf(stderr, "simulator: %v\n", err)
+			return 2
+		}
+		defer f.Close()
+		if err := pprof.StartCPUProfile(f); err != nil {
+			fmt.Fprintf(stderr, "simulator: %v\n", err)
+			return 2
+		}
+		defer pprof.StopCPUProfile()
+	}
+	if *memProfile != "" {
+		defer func() {
+			f, err := os.Create(*memProfile)
+			if err != nil {
+				fmt.Fprintf(stderr, "simulator: %v\n", err)
+				return
+			}
+			defer f.Close()
+			runtime.GC() // so the profile shows live memory, not garbage
+			if err := pprof.WriteHeapProfile(f); err != nil {
+				fmt.Fprintf(stderr, "simulator: %v\n", err)
+			}
+		}()
 	}
 
 	fmt.Fprintf(stdout, "clients=%d ops=%d runs=%d first-seed=%d snapshot-every=%d\n",

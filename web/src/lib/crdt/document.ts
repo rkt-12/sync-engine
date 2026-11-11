@@ -17,6 +17,10 @@ function keyOf(id: Identifier): string {
 export class Document {
   private readonly id: string;
   private readonly elements = new Map<string, ElementNode>();
+  // parent -> direct children, kept sorted ASCENDING by identifier; document
+  // order is the reverse (RGA puts the newest sibling first). Mirrors the Go
+  // implementation: a new element almost always has the highest identifier,
+  // so ascending order makes the common insert an append instead of a shift.
   private readonly children = new Map<string, ElementID[]>();
   private readonly appliedOps = new Set<string>();
   private readonly pendingTombstones = new Set<string>();
@@ -158,7 +162,8 @@ export class Document {
     if (!siblings) {
       return;
     }
-    for (const childId of siblings) {
+    for (let i = siblings.length - 1; i >= 0; i--) {
+      const childId = siblings[i];
       const childKey = keyOf(childId);
       const el = this.elements.get(childKey);
       if (!el) {
@@ -173,11 +178,15 @@ export class Document {
     const parentKey = keyOf(parentId);
     const siblings = this.children.get(parentKey) ?? [];
 
-    let idx = 0;
-    while (idx < siblings.length && isGreater(siblings[idx], childId)) {
-      idx++;
+    // First sibling greater than childId, by binary search.
+    let lo = 0;
+    let hi = siblings.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (isGreater(siblings[mid], childId)) hi = mid;
+      else lo = mid + 1;
     }
-    siblings.splice(idx, 0, childId);
+    siblings.splice(lo, 0, childId);
     this.children.set(parentKey, siblings);
   }
 }
