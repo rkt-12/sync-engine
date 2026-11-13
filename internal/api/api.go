@@ -10,7 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -84,7 +84,7 @@ func toDocumentJSON(d store.Document) documentJSON {
 func (s *Server) listDocuments(w http.ResponseWriter, r *http.Request) {
 	docs, err := s.docs.ListDocuments(r.Context())
 	if err != nil {
-		serverError(w, err)
+		s.serverError(w, r, err)
 		return
 	}
 	out := make([]documentJSON, 0, len(docs))
@@ -110,19 +110,19 @@ func (s *Server) createDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, found, err := s.docs.GetDocument(r.Context(), req.ID); err != nil {
-		serverError(w, err)
+		s.serverError(w, r, err)
 		return
 	} else if found {
 		writeError(w, http.StatusConflict, fmt.Sprintf("document %q already exists", req.ID))
 		return
 	}
 	if err := s.docs.CreateDocument(r.Context(), req.ID, req.Title); err != nil {
-		serverError(w, err)
+		s.serverError(w, r, err)
 		return
 	}
 	d, _, err := s.docs.GetDocument(r.Context(), req.ID)
 	if err != nil {
-		serverError(w, err)
+		s.serverError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, toDocumentJSON(d))
@@ -135,7 +135,7 @@ func (s *Server) getDocument(w http.ResponseWriter, r *http.Request) {
 	}
 	latest, err := s.ops.LatestSequence(r.Context(), d.ID)
 	if err != nil {
-		serverError(w, err)
+		s.serverError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, struct {
@@ -194,7 +194,7 @@ func (s *Server) getHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	entries, hasMore, err := s.ops.LoadHistory(r.Context(), d.ID, after, 0, int(limit))
 	if err != nil {
-		serverError(w, err)
+		s.serverError(w, r, err)
 		return
 	}
 	out := make([]historyEntryJSON, 0, len(entries))
@@ -222,7 +222,7 @@ func (s *Server) getVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		serverError(w, err)
+		s.serverError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sequence": seq, "text": doc.Materialize()})
@@ -249,7 +249,7 @@ func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		serverError(w, err)
+		s.serverError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"appended": res.Appended, "latestSequence": res.LatestSequence})
@@ -260,7 +260,7 @@ func (s *Server) requireDocument(w http.ResponseWriter, r *http.Request) (store.
 	id := r.PathValue("id")
 	d, found, err := s.docs.GetDocument(r.Context(), id)
 	if err != nil {
-		serverError(w, err)
+		s.serverError(w, r, err)
 		return store.Document{}, false
 	}
 	if !found {
@@ -296,9 +296,9 @@ func readJSON(w http.ResponseWriter, r *http.Request, into any) bool {
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		log.Printf("api: writing response: %v", err)
-	}
+	// An encode error here means the client went away mid-response (the
+	// header is already sent), so there is nothing to act on or report.
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
@@ -307,8 +307,8 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 
 // serverError logs the cause and returns a generic message, so internals
 // (SQL, paths) never reach the client.
-func serverError(w http.ResponseWriter, err error) {
-	log.Printf("api: internal error: %v", err)
+func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error) {
+	slog.Error("api internal error", "method", r.Method, "path", r.URL.Path, "error", err)
 	writeError(w, http.StatusInternalServerError, "internal error")
 }
 

@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -114,27 +114,51 @@ func NewDocumentRoom(ctx context.Context, documentID string, persister Persister
 		opt(r)
 	}
 
-	doc, seq, err := r.recover(ctx)
+	start := time.Now()
+	var info recoveryInfo
+	doc, seq, err := r.recover(ctx, &info)
 	if err != nil {
 		return nil, err
 	}
 	r.document = doc
 	r.lastSeq = seq
+
+	source := "log"
+	if info.snapshotVersion > 0 {
+		source = "snapshot"
+	}
+	slog.Info("room opened",
+		"document_id", documentID,
+		"recovered_from", source,
+		"snapshot_version", info.snapshotVersion,
+		"snapshot_seq", info.snapshotSeq,
+		"replayed_operations", info.replayed,
+		"last_seq", seq,
+		"duration_ms", float64(time.Since(start).Microseconds())/1000,
+	)
 	return r, nil
 }
 
+// recoveryInfo records how a room's state was rebuilt, for the log.
+type recoveryInfo struct {
+	snapshotVersion int64 // 0 when no snapshot was used
+	snapshotSeq     int64
+	replayed        int // operations applied on top of the snapshot, or from the whole log
+}
+
 // recover returns the document state and the highest sequence it includes.
-func (r *DocumentRoom) recover(ctx context.Context) (*crdt.Document, int64, error) {
+func (r *DocumentRoom) recover(ctx context.Context, info *recoveryInfo) (*crdt.Document, int64, error) {
 	if r.snapshots != nil {
-		doc, seq, err := r.recoverFromSnapshot(ctx)
+		doc, seq, err := r.recoverFromSnapshot(ctx, info)
 		if err == nil {
 			return doc, seq, nil
 		}
+		*info = recoveryInfo{} // nothing from a failed attempt counts
 		// A snapshot is only an optimization, so any problem with it
 		// (corrupt, wrong document, replay failure) falls back to the log.
 		// Having no snapshot yet is the normal case and not worth a log line.
 		if !errors.Is(err, errNoUsableSnapshot) {
-			log.Printf("sync: document %q: ignoring snapshots, replaying the full log: %v", r.documentID, err)
+			slog.Warn("snapshots unusable, replaying the full log", "document_id", r.documentID, "error", err)
 		}
 	}
 
@@ -146,6 +170,7 @@ func (r *DocumentRoom) recover(ctx context.Context) (*crdt.Document, int64, erro
 	if err := doc.ApplyBatch(ops); err != nil {
 		return nil, 0, fmt.Errorf("room: replaying operations for document %q: %w", r.documentID, err)
 	}
+	info.replayed = len(ops)
 	return doc, highest, nil
 }
 
@@ -155,7 +180,7 @@ var errNoUsableSnapshot = errors.New("no usable snapshot")
 // replays only the operations after the first one that restores cleanly.
 // It returns an error (and the caller does a full replay) when none do,
 // or when replaying after the chosen one fails.
-func (r *DocumentRoom) recoverFromSnapshot(ctx context.Context) (*crdt.Document, int64, error) {
+func (r *DocumentRoom) recoverFromSnapshot(ctx context.Context, info *recoveryInfo) (*crdt.Document, int64, error) {
 	snaps, err := r.snapshots.LoadSnapshots(ctx, r.documentID)
 	if err != nil {
 		return nil, 0, err
@@ -166,7 +191,7 @@ func (r *DocumentRoom) recoverFromSnapshot(ctx context.Context) (*crdt.Document,
 			err = fmt.Errorf("snapshot is for document %q", doc.ID())
 		}
 		if err != nil {
-			log.Printf("sync: document %q: skipping snapshot v%d: %v", r.documentID, snap.Version, err)
+			slog.Warn("skipping unusable snapshot", "document_id", r.documentID, "snapshot_version", snap.Version, "error", err)
 			continue
 		}
 		ops, highest, err := loadOperationsAfter(ctx, r.persister, r.documentID, snap.IncludedUpToSeq)
@@ -176,6 +201,7 @@ func (r *DocumentRoom) recoverFromSnapshot(ctx context.Context) (*crdt.Document,
 		if err := doc.ApplyBatch(ops); err != nil {
 			return nil, 0, fmt.Errorf("replaying after snapshot v%d: %w", snap.Version, err)
 		}
+		*info = recoveryInfo{snapshotVersion: snap.Version, snapshotSeq: snap.IncludedUpToSeq, replayed: len(ops)}
 		return doc, max(highest, snap.IncludedUpToSeq), nil
 	}
 	return nil, 0, errNoUsableSnapshot
@@ -360,7 +386,7 @@ func (r *DocumentRoom) noteApplied(sequenceID int64) {
 	// moment; the slow database write happens outside it.
 	state, err := r.document.Snapshot()
 	if err != nil {
-		log.Printf("sync: document %q: encoding snapshot: %v", r.documentID, err)
+		slog.Error("encoding snapshot failed", "document_id", r.documentID, "error", err)
 		return
 	}
 	seq := r.lastSeq
@@ -371,8 +397,12 @@ func (r *DocumentRoom) noteApplied(sequenceID int64) {
 		defer r.snapWG.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), snapshotSaveTimeout)
 		defer cancel()
+		start := time.Now()
 		if err := r.snapshots.SaveSnapshot(ctx, r.documentID, state, seq); err != nil {
-			log.Printf("sync: document %q: saving snapshot: %v", r.documentID, err)
+			slog.Error("saving snapshot failed", "document_id", r.documentID, "seq", seq, "error", err)
+		} else {
+			slog.Debug("snapshot saved", "document_id", r.documentID, "seq", seq, "bytes", len(state),
+				"duration_ms", float64(time.Since(start).Microseconds())/1000)
 		}
 		r.mu.Lock()
 		r.snapSaving = false

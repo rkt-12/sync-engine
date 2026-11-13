@@ -5,7 +5,8 @@ package main
 import (
 	"context"
 	"errors"
-	"log"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"sync-engine/internal/api"
+	"sync-engine/internal/logging"
 	"sync-engine/internal/store"
 	"sync-engine/internal/sync"
 )
@@ -26,8 +28,16 @@ const (
 )
 
 func main() {
+	logger, err := logging.New(os.Stderr, os.Getenv("LOG_LEVEL"), os.Getenv("LOG_FORMAT"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sync-engine:", err)
+		os.Exit(2)
+	}
+	slog.SetDefault(logger)
+
 	if err := run(); err != nil {
-		log.Fatal(err)
+		slog.Error("server stopped", "error", err)
+		os.Exit(1)
 	}
 }
 
@@ -77,12 +87,12 @@ func run() error {
 
 	httpServer := &http.Server{
 		Addr:    addr,
-		Handler: withCORS(mux),
+		Handler: logging.AccessLog(withCORS(mux)),
 	}
 
 	serveErr := make(chan error, 1)
 	go func() {
-		log.Printf("sync-engine server listening on %s", addr)
+		slog.Info("server listening", "addr", addr)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serveErr <- err
 		}
@@ -95,7 +105,7 @@ func run() error {
 	case err := <-serveErr:
 		return err
 	case sig := <-sigCh:
-		log.Printf("received %s, shutting down gracefully", sig)
+		slog.Info("shutting down gracefully", "signal", sig.String())
 	}
 
 	// Graceful shutdown (project brief, Section 6): close every live

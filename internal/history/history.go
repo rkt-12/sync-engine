@@ -7,7 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 
 	"sync-engine/internal/crdt"
 	"sync-engine/internal/store"
@@ -54,7 +54,7 @@ func StateAt(ctx context.Context, src Source, snaps Snapshots, documentID string
 		if doc, err := fromSnapshot(ctx, src, snaps, documentID, seq); err == nil {
 			return doc, nil
 		} else if !errors.Is(err, errNoSnapshot) {
-			log.Printf("history: document %q: ignoring snapshots for sequence %d: %v", documentID, seq, err)
+			slog.Warn("ignoring snapshots for a time-travel read", "document_id", documentID, "seq", seq, "error", err)
 		}
 	}
 	return replay(ctx, src, crdt.NewDocument(documentID), documentID, 0, seq)

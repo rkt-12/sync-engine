@@ -13,11 +13,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"runtime"
 	"runtime/pprof"
 	"time"
 
+	"sync-engine/internal/logging"
 	"sync-engine/internal/simulation"
 )
 
@@ -45,11 +47,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.Float64Var(&cfg.RestartProbability, "restart", 0, "per-step chance the server restarts")
 	cpuProfile := fs.String("cpuprofile", "", "write a CPU profile of the runs to this file (inspect with go tool pprof)")
 	memProfile := fs.String("memprofile", "", "write a heap profile, taken after the runs, to this file")
+	logLevel := fs.String("log-level", "error", "server log level during the runs: debug, info, warn or error (chaos runs restart the server hundreds of times, so the default is quiet)")
 	chaos := fs.Bool("chaos", false, "turn on every fault with moderate defaults (and snapshots every 1000 operations if unset)")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	logger, err := logging.New(stderr, *logLevel, "text")
+	if err != nil {
+		fmt.Fprintln(stderr, "simulator:", err)
+		return 2
+	}
+	slog.SetDefault(logger)
 	if cfg.NumClients < 1 || cfg.NumOperations < 0 || *runs < 1 {
 		fmt.Fprintln(stderr, "simulator: -clients and -runs must be at least 1, -ops at least 0")
 		return 2

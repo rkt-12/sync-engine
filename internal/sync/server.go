@@ -1,10 +1,10 @@
 package sync
 
 import (
-	"encoding/json"
 	"context"
+	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -93,7 +93,7 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	if err := s.documents.CreateDocumentIfNotExists(ctx, env.DocumentID, ""); err != nil {
-		log.Printf("sync: failed to ensure document %q exists: %v", env.DocumentID, err)
+		slog.Error("failed to ensure document exists", "document_id", env.DocumentID, "client_id", env.ClientID, "error", err)
 		s.Connections.Unregister(client)
 		client.Close("failed to join document")
 		return
@@ -101,7 +101,7 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 
 	room, err := s.Rooms.GetOrCreateRoom(ctx, env.DocumentID)
 	if err != nil {
-		log.Printf("sync: failed to join document %q: %v", env.DocumentID, err)
+		slog.Error("failed to join document", "document_id", env.DocumentID, "client_id", env.ClientID, "error", err)
 		s.Connections.Unregister(client)
 		client.Close("failed to join document")
 		return
@@ -112,10 +112,10 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 
 	if after := incrementalJoinOffset(env); after != nil {
 		if err := room.HandleSyncRequest(ctx, client, *after); err != nil {
-			log.Printf("sync: sending incremental sync for document %q: %v", env.DocumentID, err)
+			slog.Error("sending incremental sync failed", "document_id", env.DocumentID, "client_id", env.ClientID, "error", err)
 		}
 	} else if err := room.SendInitialSync(ctx, client); err != nil {
-		log.Printf("sync: sending initial_sync for document %q: %v", env.DocumentID, err)
+		slog.Error("sending initial_sync failed", "document_id", env.DocumentID, "client_id", env.ClientID, "error", err)
 	}
 
 	// Blocks until the connection ends.

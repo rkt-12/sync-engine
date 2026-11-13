@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 
 	"sync-engine/internal/crdt"
 	"sync-engine/internal/protocol"
@@ -57,6 +58,8 @@ func HandleEnvelope(ctx context.Context, room *DocumentRoom, from *Client, env p
 	}
 
 	if err != nil {
+		slog.Warn("message rejected",
+			"document_id", room.documentID, "client_id", from.ClientID(), "type", string(env.Type), "error", err)
 		if errEnv, buildErr := buildErrorEnvelope(err); buildErr == nil {
 			from.Enqueue(errEnv)
 		}

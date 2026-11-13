@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -220,11 +221,26 @@ func TestAPI_Revert(t *testing.T) {
 }
 
 func TestAPI_InternalErrorsDoNotLeakDetails(t *testing.T) {
+	var logged bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logged, nil)))
+	defer slog.SetDefault(old)
+
 	rev := &fakeReverter{err: os.ErrPermission}
 	h := testServer(fakeDocs{"d1": {ID: "d1"}}, typedLog("a"), rev)
 	rec, body := do(t, h, "POST", "/api/documents/d1/revert", `{"toSequence":0}`)
 	if rec.Code != http.StatusInternalServerError || body["error"] != "internal error" {
 		t.Errorf("= %d %v, want 500 with a generic message", rec.Code, body)
+	}
+
+	// The detail the client must not see is in the server log, with the request that caused it.
+	var line map[string]any
+	if err := json.Unmarshal(logged.Bytes(), &line); err != nil {
+		t.Fatalf("no JSON log line for the internal error: %v (%q)", err, logged.String())
+	}
+	if line["level"] != "ERROR" || line["method"] != "POST" || line["path"] != "/api/documents/d1/revert" ||
+		!strings.Contains(line["error"].(string), "permission") {
+		t.Errorf("log line = %v", line)
 	}
 }
 
