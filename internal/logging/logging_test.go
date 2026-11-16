@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -71,7 +72,7 @@ func TestAccessLog_RecordsMethodPathStatusAndDuration(t *testing.T) {
 	buf := captureDefault(t, "info")
 	h := AccessLog(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTeapot)
-	}))
+	}), nil)
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/api/documents", nil))
 
 	var rec map[string]any
@@ -88,7 +89,7 @@ func TestAccessLog_RecordsMethodPathStatusAndDuration(t *testing.T) {
 
 func TestAccessLog_DefaultsToStatus200AndQuietsHealthChecks(t *testing.T) {
 	buf := captureDefault(t, "info")
-	h := AccessLog(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) }))
+	h := AccessLog(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) }), nil)
 
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/healthz", nil))
 	if buf.Len() != 0 {
@@ -111,7 +112,7 @@ func TestAccessLog_LeavesWebSocketUpgradesWorking(t *testing.T) {
 		}
 		_ = conn.WriteMessage(websocket.TextMessage, []byte("hello"))
 		conn.Close()
-	})))
+	}), nil))
 	defer srv.Close()
 
 	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws", nil)
@@ -126,5 +127,27 @@ func TestAccessLog_LeavesWebSocketUpgradesWorking(t *testing.T) {
 	srv.Close() // waits for the handler, so the log line exists
 	if !strings.Contains(buf.String(), `"status":101`) {
 		t.Errorf("upgrade not logged as 101: %s", buf.String())
+	}
+}
+
+func TestAccessLog_ObserverGetsTheMatchedRoutePatternNotTheRawPath(t *testing.T) {
+	captureDefault(t, "info")
+	type seen struct {
+		method, route string
+		status        int
+	}
+	var got []seen
+	mux := NewMux()
+	mux.HandleFunc("GET /api/documents/{id}", func(w http.ResponseWriter, r *http.Request) {})
+	h := AccessLog(mux, func(method, route string, status int, _ time.Duration) {
+		got = append(got, seen{method, route, status})
+	})
+
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/documents/secret-doc-123", nil))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/nope", nil))
+
+	want := []seen{{"GET", "GET /api/documents/{id}", 200}, {"GET", "", 404}}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("observed %+v, want %+v (a document id must never become a label)", got, want)
 	}
 }

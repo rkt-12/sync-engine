@@ -61,8 +61,13 @@ func New(docs Documents, ops Log, snapshots history.Snapshots, reverter Reverter
 	return &Server{docs: docs, ops: ops, snapshots: snapshots, reverter: reverter}
 }
 
+// Router is what Register needs: *http.ServeMux and *logging.Mux both satisfy it.
+type Router interface {
+	HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request))
+}
+
 // Register mounts the API routes on mux.
-func (s *Server) Register(mux *http.ServeMux) {
+func (s *Server) Register(mux Router) {
 	mux.HandleFunc("GET /api/documents", s.listDocuments)
 	mux.HandleFunc("POST /api/documents", s.createDocument)
 	mux.HandleFunc("GET /api/documents/{id}", s.getDocument)

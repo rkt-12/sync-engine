@@ -107,6 +107,7 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	room.Join(client)
+	room.metrics.ConnectionsTotal.Inc()
 
 	go client.WritePump()
 

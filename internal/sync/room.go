@@ -87,6 +87,7 @@ type DocumentRoom struct {
 	// Snapshotting. The invariant: document holds exactly the operations
 	// with sequence_id <= lastSeq, which is what a snapshot records.
 	history       history.Source
+	metrics       *Metrics // never nil; its instruments may be
 	snapshots     SnapshotStore
 	snapshotEvery int
 	lastSeq       int64
@@ -109,6 +110,7 @@ func NewDocumentRoom(ctx context.Context, documentID string, persister Persister
 
 		cursorSentAt: make(map[string]time.Time),
 		now:          time.Now,
+		metrics:      &Metrics{},
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -127,6 +129,7 @@ func NewDocumentRoom(ctx context.Context, documentID string, persister Persister
 	if info.snapshotVersion > 0 {
 		source = "snapshot"
 	}
+	r.metrics.RoomOpenSeconds.With(source).Observe(since(start))
 	slog.Info("room opened",
 		"document_id", documentID,
 		"recovered_from", source,
@@ -297,9 +300,11 @@ func (r *DocumentRoom) HandleCursorUpdate(from RoomClient, cursor protocol.Curso
 	r.cursors[id] = cursor
 	now := r.now()
 	if now.Sub(r.cursorSentAt[id]) < cursorMinInterval {
+		r.metrics.Cursors.With("throttled").Inc()
 		return
 	}
 	r.cursorSentAt[id] = now
+	r.metrics.Cursors.With("relayed").Inc()
 	if env, err := protocol.NewCursorEnvelope(r.documentID, id, cursor); err == nil {
 		r.broadcastEnvelope(from, env, false)
 	}
@@ -334,6 +339,7 @@ func (r *DocumentRoom) SendInitialSync(ctx context.Context, to RoomClient) error
 	if err != nil {
 		return fmt.Errorf("room: building initial_sync envelope: %w", err)
 	}
+	r.metrics.Syncs.With("initial").Inc()
 	if !to.Enqueue(env) {
 		to.Close("slow consumer: could not deliver initial_sync")
 	}
@@ -351,21 +357,26 @@ func (r *DocumentRoom) HandleOperation(ctx context.Context, from RoomClient, op 
 	// is replayed whenever this room is rebuilt, so one the engine would
 	// reject (wrong document, unknown parent, duplicate element) must
 	// never reach the log -- it would make the document unloadable.
+	retry := r.document.HasOperation(op.ID())
 	if err := r.document.Validate(op); err != nil {
+		r.metrics.Operations.With("rejected").Inc()
 		return fmt.Errorf("room: rejecting operation: %w", err)
 	}
 
-	sequenceID, err := r.persister.AppendOperation(ctx, op)
+	sequenceID, err := r.appendTimed(ctx, op)
 	if err != nil {
+		r.metrics.Operations.With("error").Inc()
 		return fmt.Errorf("room: persisting operation: %w", err)
 	}
 
 	if err := r.document.Apply(op); err != nil {
 		// Persisted but not reflected in this room's in-memory cache.
 		r.snapUnsafe = true
+		r.metrics.Operations.With("error").Inc()
 		return fmt.Errorf("room: applying operation to in-memory replica (persisted as seq=%d): %w", sequenceID, err)
 	}
 	r.noteApplied(sequenceID)
+	r.countAccepted(retry)
 
 	r.acknowledge(from, messageID, sequenceID)
 	r.broadcastOperation(from, messageID, op)
@@ -398,9 +409,13 @@ func (r *DocumentRoom) noteApplied(sequenceID int64) {
 		ctx, cancel := context.WithTimeout(context.Background(), snapshotSaveTimeout)
 		defer cancel()
 		start := time.Now()
-		if err := r.snapshots.SaveSnapshot(ctx, r.documentID, state, seq); err != nil {
+		err := r.snapshots.SaveSnapshot(ctx, r.documentID, state, seq)
+		r.metrics.SnapshotSeconds.Observe(since(start))
+		if err != nil {
+			r.metrics.Snapshots.With("failed").Inc()
 			slog.Error("saving snapshot failed", "document_id", r.documentID, "seq", seq, "error", err)
 		} else {
+			r.metrics.Snapshots.With("saved").Inc()
 			slog.Debug("snapshot saved", "document_id", r.documentID, "seq", seq, "bytes", len(state),
 				"duration_ms", float64(time.Since(start).Microseconds())/1000)
 		}
@@ -432,18 +447,23 @@ func (r *DocumentRoom) HandleOperationBatch(ctx context.Context, from RoomClient
 	// idempotently.
 	var lastSequence int64
 	for i, op := range ops {
+		retry := r.document.HasOperation(op.ID())
 		if err := r.document.Validate(op); err != nil {
+			r.metrics.Operations.With("rejected").Inc()
 			return fmt.Errorf("room: rejecting operation %d of %d in batch: %w", i+1, len(ops), err)
 		}
-		sequenceID, err := r.persister.AppendOperation(ctx, op)
+		sequenceID, err := r.appendTimed(ctx, op)
 		if err != nil {
+			r.metrics.Operations.With("error").Inc()
 			return fmt.Errorf("room: persisting operation %d of %d in batch: %w", i+1, len(ops), err)
 		}
 		if err := r.document.Apply(op); err != nil {
 			r.snapUnsafe = true
+			r.metrics.Operations.With("error").Inc()
 			return fmt.Errorf("room: applying operation %d of %d in batch (persisted as seq=%d): %w", i+1, len(ops), sequenceID, err)
 		}
 		r.noteApplied(sequenceID)
+		r.countAccepted(retry)
 		lastSequence = sequenceID
 	}
 
@@ -481,6 +501,7 @@ func (r *DocumentRoom) HandleSyncRequest(ctx context.Context, from RoomClient, l
 	if err != nil {
 		return fmt.Errorf("room: building sync_response envelope: %w", err)
 	}
+	r.metrics.Syncs.With("incremental").Inc()
 	if !from.Enqueue(env) {
 		from.Close("slow consumer: could not deliver sync_response")
 	}
@@ -526,14 +547,40 @@ func (r *DocumentRoom) broadcastOperation(from RoomClient, messageID string, op 
 
 // broadcastEnvelope sends env to every client except from.
 func (r *DocumentRoom) broadcastEnvelope(from RoomClient, env protocol.Envelope, closeOnFailure bool) {
+	kind := "ephemeral" // presence and cursors: may be dropped
+	if closeOnFailure {
+		kind = "operation" // a client that cannot keep up with these is closed
+	}
 	for id, client := range r.clients {
 		if id == from.ClientID() {
 			continue
 		}
-		if !client.Enqueue(env) && closeOnFailure {
+		if client.Enqueue(env) {
+			r.metrics.Broadcasts.With(kind, "sent").Inc()
+			continue
+		}
+		r.metrics.Broadcasts.With(kind, "dropped").Inc()
+		if closeOnFailure {
 			client.Close("slow consumer: could not deliver broadcast")
 		}
 	}
+}
+
+// appendTimed appends op to the log and records how long that took.
+func (r *DocumentRoom) appendTimed(ctx context.Context, op crdt.Operation) (int64, error) {
+	start := time.Now()
+	seq, err := r.persister.AppendOperation(ctx, op)
+	r.metrics.PersistSeconds.Observe(since(start))
+	return seq, err
+}
+
+// countAccepted records an operation that was persisted and applied; one the room had already applied is a retry.
+func (r *DocumentRoom) countAccepted(retry bool) {
+	if retry {
+		r.metrics.Operations.With("duplicate").Inc()
+		return
+	}
+	r.metrics.Operations.With("accepted").Inc()
 }
 
 // ErrHistoryUnavailable is returned by Revert on a room built without WithHistory.
@@ -582,12 +629,14 @@ func (r *DocumentRoom) Revert(ctx context.Context, toSequence int64) (RevertResu
 		if err := r.document.Validate(op); err != nil {
 			return RevertResult{}, fmt.Errorf("room: revert operation %d of %d rejected: %w", i+1, len(plan), err)
 		}
-		sequenceID, err := r.persister.AppendOperation(ctx, op)
+		sequenceID, err := r.appendTimed(ctx, op)
 		if err != nil {
+			r.metrics.Reverts.With("error").Inc()
 			return RevertResult{}, fmt.Errorf("room: persisting revert operation %d of %d: %w", i+1, len(plan), err)
 		}
 		if err := r.document.Apply(op); err != nil {
 			r.snapUnsafe = true
+			r.metrics.Reverts.With("error").Inc()
 			return RevertResult{}, fmt.Errorf("room: applying revert operation %d of %d (persisted as seq=%d): %w", i+1, len(plan), sequenceID, err)
 		}
 		r.noteApplied(sequenceID)
@@ -600,10 +649,16 @@ func (r *DocumentRoom) Revert(ctx context.Context, toSequence int64) (RevertResu
 			return RevertResult{}, fmt.Errorf("room: building revert broadcast: %w", err)
 		}
 		for _, client := range r.clients {
-			if !client.Enqueue(env) {
-				client.Close("slow consumer: could not deliver revert")
+			if client.Enqueue(env) {
+				r.metrics.Broadcasts.With("operation", "sent").Inc()
+				continue
 			}
+			r.metrics.Broadcasts.With("operation", "dropped").Inc()
+			client.Close("slow consumer: could not deliver revert")
 		}
+		r.metrics.Reverts.With("applied").Inc()
+	} else {
+		r.metrics.Reverts.With("noop").Inc()
 	}
 	return RevertResult{Appended: len(plan), LatestSequence: r.lastSeq}, nil
 }

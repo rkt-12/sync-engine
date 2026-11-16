@@ -15,6 +15,7 @@ import (
 
 	"sync-engine/internal/api"
 	"sync-engine/internal/logging"
+	"sync-engine/internal/metrics"
 	"sync-engine/internal/store"
 	"sync-engine/internal/sync"
 )
@@ -72,13 +73,19 @@ func run() error {
 	opStore := store.NewOperationStore(pool)
 	docStore := store.NewDocumentStore(pool)
 	snapStore := store.NewSnapshotStore(pool)
+	reg := metrics.NewRegistry()
+	reg.RegisterRuntime()
 	syncServer := sync.NewServer(opStore, docStore, defaultRoomGrace,
 		sync.WithSnapshots(snapStore, defaultSnapshotEvery),
 		sync.WithHistory(opStore),
+		sync.WithMetrics(sync.NewMetrics(reg)),
 	)
+	sync.RegisterGauges(reg, syncServer)
 
-	mux := http.NewServeMux()
+	// logging.Mux so the access log and the metrics see which route pattern served a request.
+	mux := logging.NewMux()
 	mux.HandleFunc("/ws", syncServer.ServeWS)
+	mux.HandleFunc("/metrics", reg.Handler().ServeHTTP)
 	api.New(docStore, opStore, snapStore, syncServer.Rooms).Register(mux)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -87,7 +94,7 @@ func run() error {
 
 	httpServer := &http.Server{
 		Addr:    addr,
-		Handler: logging.AccessLog(withCORS(mux)),
+		Handler: logging.AccessLog(withCORS(mux), reg.HTTPObserver()),
 	}
 
 	serveErr := make(chan error, 1)

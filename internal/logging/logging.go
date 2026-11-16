@@ -75,24 +75,36 @@ func (r *statusRecorder) Flush() {
 	}
 }
 
-// AccessLog logs one line per HTTP request: method, path, status, duration.
-// Routine probes (/healthz) log at debug level so they do not drown real
+// Observer is told about every finished request; route is the matched mux
+// pattern ("" if none matched). The metrics package provides one.
+type Observer func(method, route string, status int, d time.Duration)
+
+// AccessLog logs one line per HTTP request: method, path, status, duration,
+// and passes the same facts to observe (which may be nil). Routine probes
+// (/healthz, /metrics) log at debug level so they do not drown real
 // traffic. A WebSocket's duration is the length of the whole connection.
-func AccessLog(next http.Handler) http.Handler {
+func AccessLog(next http.Handler, observe Observer) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		r, route := withRouteSlot(r)
 		next.ServeHTTP(rec, r)
+		elapsed := time.Since(start)
+
+		// *route is the pattern a logging.Mux matched; "" if none did.
+		if observe != nil {
+			observe(r.Method, *route, rec.status, elapsed)
+		}
 
 		level := slog.LevelInfo
-		if r.URL.Path == "/healthz" {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/metrics" {
 			level = slog.LevelDebug
 		}
 		slog.Log(r.Context(), level, "http request",
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", rec.status,
-			"duration_ms", float64(time.Since(start).Microseconds())/1000,
+			"duration_ms", float64(elapsed.Microseconds())/1000,
 		)
 	})
 }
