@@ -52,7 +52,14 @@ func (c *Client) Enqueue(env protocol.Envelope) bool {
 	if err != nil {
 		return false
 	}
+	return c.EnqueueEncoded(data)
+}
 
+// EnqueueEncoded implements EncodedEnqueuer: it queues bytes that were
+// already produced by protocol.Encode, so a message for many clients is
+// encoded once instead of once per client. The pump only reads data, so
+// callers may share one slice across clients but must not modify it.
+func (c *Client) EnqueueEncoded(data []byte) bool {
 	select {
 	case <-c.closed:
 		return false

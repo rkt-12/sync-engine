@@ -55,6 +55,36 @@ func WithSnapshots(snapshots SnapshotStore, every int) RoomOption {
 // fetches while reconstructing a document's full history
 const loadPageSize = 1000
 
+// EncodedEnqueuer is an optional capability of a RoomClient: accepting a
+// message that has already been encoded. When every recipient has it, a
+// broadcast is encoded once rather than once per recipient, which was the
+// largest cost of the server's hot path (see docs/performance.md).
+type EncodedEnqueuer interface {
+	EnqueueEncoded(data []byte) bool
+}
+
+// sharedEnvelope delivers one envelope to many clients, encoding it at
+// most once and only if some recipient can take encoded bytes.
+type sharedEnvelope struct {
+	env     protocol.Envelope
+	data    []byte
+	err     error
+	encoded bool
+}
+
+func (s *sharedEnvelope) deliver(c RoomClient) bool {
+	if e, ok := c.(EncodedEnqueuer); ok {
+		if !s.encoded {
+			s.data, s.err = protocol.Encode(s.env)
+			s.encoded = true
+		}
+		if s.err == nil {
+			return e.EnqueueEncoded(s.data)
+		}
+	}
+	return c.Enqueue(s.env)
+}
+
 // RoomClient is the interface DocumentRoom uses to interact with a connected client
 type RoomClient interface {
 	// ClientID returns this client's protocol-level identifier
@@ -551,11 +581,12 @@ func (r *DocumentRoom) broadcastEnvelope(from RoomClient, env protocol.Envelope,
 	if closeOnFailure {
 		kind = "operation" // a client that cannot keep up with these is closed
 	}
+	shared := &sharedEnvelope{env: env}
 	for id, client := range r.clients {
 		if id == from.ClientID() {
 			continue
 		}
-		if client.Enqueue(env) {
+		if shared.deliver(client) {
 			r.metrics.Broadcasts.With(kind, "sent").Inc()
 			continue
 		}
@@ -648,8 +679,9 @@ func (r *DocumentRoom) Revert(ctx context.Context, toSequence int64) (RevertResu
 		if err != nil {
 			return RevertResult{}, fmt.Errorf("room: building revert broadcast: %w", err)
 		}
+		shared := &sharedEnvelope{env: env}
 		for _, client := range r.clients {
-			if client.Enqueue(env) {
+			if shared.deliver(client) {
 				r.metrics.Broadcasts.With("operation", "sent").Inc()
 				continue
 			}
