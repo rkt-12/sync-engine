@@ -64,10 +64,12 @@ harmless (Phase 5b: `DocumentRoom` membership is a set).
 
 ### `initial_sync`
 
-Sent exactly once per successful join. Carries every operation needed
-to materialize current document state (full replay in v1; snapshot +
-remainder starting Phase 8) plus `serverSequence`, the offset the
-client should remember and send back in a future `sync_request`.
+Sent exactly once per successful full join. Carries every operation
+needed to materialize current document state (the whole log: snapshots
+are used by the server to rebuild a room, never sent to clients) plus
+`serverSequence`, the offset the client remembers and later sends back
+as `lastKnownServerSequence`. A client that already holds a replica joins
+with an offset and gets `sync_response` pages instead.
 
 ### `operation` / `operation_batch`
 
@@ -87,10 +89,11 @@ behavior**: a client that sent an `operation` and didn't receive an
 
 Server → client only. Confirms `acknowledgedMessageId` was durably
 persisted (`operations` table write succeeded), carrying the assigned
-`serverSequence`. The client uses this to advance its own
-`lastKnownServerSequence` bookkeeping (`docs/synchronization-protocol.md`)
-and to remove the corresponding entry from its local pending-operations
-queue once Phase 7 exists.
+`serverSequence`. The client uses this to remove the corresponding entry
+from its pending-operations queue (persisted in IndexedDB), and to advance
+its `lastKnownServerSequence`, but only once it is caught up: an ack that
+arrives while it is still syncing must not move the offset
+(`docs/synchronization-protocol.md` explains the bug this prevents).
 
 ### `sync_request` / `sync_response`
 

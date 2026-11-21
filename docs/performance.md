@@ -38,9 +38,15 @@ runs on three shapes:
 
 - Typing and random documents scale **linearly** (about 0.65 µs per
   element to build); a snapshot is about 130 bytes per element.
-- A 100,000-deep typing chain materializes in 22 ms and does not
-  overflow the stack, which settles the recursion concern in the handoff
-  guide (bug 7).
+- **Deep chains (handoff guide bug 7).** In Go a 100,000-deep typing
+  chain materializes in 22 ms with no stack problem. **The web client was
+  not so lucky**: its tree walk was recursive, and a single author's run
+  of about 10,000 characters made `materialize()` throw "Maximum call
+  stack size exceeded" (confirmed at 10,000, 20,000, 50,000 and 100,000;
+  fine at 5,000). This was found in Phase 13, after an earlier version of
+  this page wrongly said the concern was settled. The walk is now
+  iterative; a 100,000-character chain builds in 169 ms and materializes
+  in 84 ms in TypeScript, and two tests fail on the old code.
 - **Heap per element** (live, after GC): typing 197 B at 100K (230 B at
   10K), random 168 B (193 B), wide 137 B (154 B). Measured before the
   sibling change; that change reorders a slice and was not expected to
@@ -70,8 +76,8 @@ Document order is unchanged.
 
 Typing and random shapes did not change beyond run-to-run noise. All
 convergence, snapshot-equivalence, cross-language vector and simulation
-tests pass on the new ordering. TypeScript performance was only measured
-for this one case, not benchmarked generally.
+tests pass on the new ordering. TypeScript performance was measured only
+for the wide-sibling and deep-chain cases, not benchmarked generally.
 
 ## 2. The server under load (`cmd/stress`)
 

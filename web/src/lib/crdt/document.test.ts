@@ -208,3 +208,29 @@ describe("visibleSequence", () => {
     expect(visible[0]).toEqual(b.elementId);
   });
 });
+describe("deep documents", () => {
+  // A single author typing or pasting a long run makes a chain as deep as the run.
+  // A recursive walk overflowed the JavaScript stack at about 10,000 characters.
+  function chain(n: number): { doc: Document; text: string } {
+    const doc = new Document("deep");
+    let parent: { clientId: number; counter: number } = RootID;
+    for (let i = 1; i <= n; i++) {
+      const id = { clientId: 1, counter: i };
+      doc.insert({ kind: "insert", operationId: id, documentId: "deep", clientId: 1, logicalClock: i, parentElementId: parent, elementId: id, value: String.fromCharCode(97 + (i % 26)) });
+      parent = id;
+    }
+    return { doc, text: Array.from({ length: n }, (_, k) => String.fromCharCode(97 + ((k + 1) % 26))).join("") };
+  }
+
+  it("materializes a 100,000-character chain without overflowing the stack, in the right order", () => {
+    const { doc, text } = chain(100_000);
+    expect(doc.materialize()).toBe(text);
+  });
+
+  it("walks a deep chain for visibleSequence and cursor offsets too", () => {
+    const { doc } = chain(50_000);
+    expect(doc.visibleSequence()).toHaveLength(50_000);
+    expect(doc.visibleOffsetAfter({ clientId: 1, counter: 50_000 })).toBe(50_000);
+    expect(doc.visibleOffsetAfter({ clientId: 1, counter: 1 })).toBe(1);
+  });
+});

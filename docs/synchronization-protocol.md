@@ -1,7 +1,8 @@
 # Synchronization / Reconnection Protocol
 
-Status: STUB — full state-machine specification is a Phase 7
-deliverable. This file records the decisions already made in Phase 0.
+Status: implemented (Phase 7, extended in Phases 8 and 11). The Phase 0
+decisions below still hold; the reconnect flow, client state machine,
+backoff, offline persistence and snapshot sections match the code.
 
 ## Decided in Phase 0
 
@@ -127,7 +128,10 @@ the id until it reloads (known limit).
 ## Known limits
 
 - The replica itself is not persisted, so a reload always does a full
-  `initial_sync`; snapshots in Phase 8 are the planned fix.
+  `initial_sync`. The server's snapshots (Phase 8) do not change that:
+  they let a room be rebuilt quickly, but clients are still sent the
+  whole log. Sending a snapshot to clients, and persisting the client
+  replica, are not implemented.
 - No message-level dedup by `messageId` (a retried message is
   re-broadcast; harmless).
 - No authentication; client ids can be forged.

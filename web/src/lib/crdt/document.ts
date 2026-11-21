@@ -157,20 +157,39 @@ export class Document {
     return count;
   }
 
+  /**
+   * Depth-first traversal in document order (children newest first), calling
+   * visit for every element under parentKey.
+   *
+   * Iterative on purpose. A single author typing or pasting a long run makes
+   * a chain: every element is the child of the previous one, so the tree is
+   * as deep as the run is long. A recursive walk overflowed the JavaScript
+   * stack at about 10,000 characters and made materialize() throw.
+   */
   private walk(parentKey: string, visit: (id: ElementID, el: ElementNode) => void): void {
-    const siblings = this.children.get(parentKey);
-    if (!siblings) {
+    const root = this.children.get(parentKey);
+    if (!root) {
       return;
     }
-    for (let i = siblings.length - 1; i >= 0; i--) {
-      const childId = siblings[i];
+    // Each frame is a sibling list and the index of the next sibling to visit (counting down: newest first).
+    const stack: { siblings: ElementID[]; next: number }[] = [{ siblings: root, next: root.length - 1 }];
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      if (frame.next < 0) {
+        stack.pop();
+        continue;
+      }
+      const childId = frame.siblings[frame.next--];
       const childKey = keyOf(childId);
       const el = this.elements.get(childKey);
       if (!el) {
         throw new Error(`crdt: internal invariant violated: child ${childKey} has no element entry`);
       }
       visit(childId, el);
-      this.walk(childKey, visit);
+      const grandchildren = this.children.get(childKey);
+      if (grandchildren && grandchildren.length > 0) {
+        stack.push({ siblings: grandchildren, next: grandchildren.length - 1 });
+      }
     }
   }
 

@@ -300,3 +300,28 @@ type fakeOperation struct{}
 func (fakeOperation) ID() OperationID     { return OperationID{} }
 func (fakeOperation) Document() string    { return "doc-1" }
 func (fakeOperation) Kind() OperationKind { return "fake" }
+
+// A single author typing a long run makes a chain as deep as the run is long.
+// The tree walk is recursive in Go; this guards that 100,000 deep stays fine
+// (the TypeScript client's walk overflowed at about 10,000 and is iterative now).
+func TestDocument_DeepChainMaterializes(t *testing.T) {
+	const n = 100_000
+	d := NewDocument("deep")
+	parent := ElementID(RootID)
+	want := make([]rune, n)
+	for i := 1; i <= n; i++ {
+		ch := rune('a' + i%26)
+		op := insertOp("deep", 1, uint64(i), parent, ch)
+		if err := d.Insert(op); err != nil {
+			t.Fatalf("Insert %d failed: %v", i, err)
+		}
+		parent = op.ElementID
+		want[i-1] = ch
+	}
+	if got := d.Materialize(); got != string(want) {
+		t.Errorf("a %d-deep chain materialized wrongly (length %d)", n, len(got))
+	}
+	if got := len(d.VisibleElements()); got != n {
+		t.Errorf("VisibleElements = %d, want %d", got, n)
+	}
+}
