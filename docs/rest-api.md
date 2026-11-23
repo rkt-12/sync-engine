@@ -50,6 +50,13 @@ id over the WebSocket, so the two paths never conflict.
 get the next page. `createdAt` is display only: versions are named by
 `sequence`, never by time (Invariant 5).
 
+## About sequences
+
+A `sequence` is the operations table's database-wide serial number, **not** a
+per-document count: other documents use the numbers too, so a document's first
+operation can have sequence 250,988. Take sequences from the history or from
+`latestSequence`; do not assume they start at 1 or are dense.
+
 ## Time travel
 
 `GET /api/documents/{id}/versions/{sequence}` returns
